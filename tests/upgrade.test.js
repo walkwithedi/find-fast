@@ -13,6 +13,7 @@ const {chromium} = require('playwright');
 
 const ROOT = path.resolve(__dirname, '..');
 const FILES = ['find_fast.py', 'find_fast_core.py', 'find_fast_gtk.py', 'find_fast_web.py', 'find_fast.html',
+  'find_fast_md.py', 'find_fast_ops.py', 'doc2kb_core.py', 'DOC2KB_CORE_VERSION',
   '秒搜文件.desktop', 'install.sh', 'tool_upgrade.py', 'upgrade-keep.txt', 'TOOL_UPGRADE_VERSION',
   'README.md', 'README.zh-CN.md', 'LICENSE', 'CHANGELOG.md', 'VERSION'];
 const ZIPPER = `
