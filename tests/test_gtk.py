@@ -98,8 +98,9 @@ class GtkTest(unittest.TestCase):
         self.assertFalse(w.tree.get_headers_visible())
         self.assertEqual(len(w.tree.get_columns()), 2)          # icon with name over folder; size over time
         self.assertEqual([l for l in (i.get_label() for i in w.menu.get_children()) if l],
-                         ['打开', '定位', '复制路径', '复制文件', '排除所在文件夹', '跳到最新版', '重新扫描'])
-        self.assertEqual(sum(isinstance(i, ui.Gtk.SeparatorMenuItem) for i in w.menu.get_children()), 2)
+                         ['打开', '定位', '复制路径', '复制文件', '剪切', '复制 Markdown', '保存 Markdown……', '粘贴',
+                          '全选', '取消选择', '移到回收站', '排除所在文件夹', '跳到最新版', '重新扫描'])
+        self.assertEqual(sum(isinstance(i, ui.Gtk.SeparatorMenuItem) for i in w.menu.get_children()), 4)
         self.assertEqual([b.get_property('text') for b in w.sort_items], core.sort_labels('zh'))
         w2 = ui.Window(self.app, self.index, 'en')
         self.assertEqual(w2.win.get_title(), 'find-fast')
@@ -985,8 +986,329 @@ class GtkTest(unittest.TestCase):
             self.assertLess(v, 0.5, k)
 
 
+    # ------------------------------------------------------------ several rows, batch operations
+
+    def wait_job(self):
+        self.assertTrue(pump(until=lambda: self.w.job is None))
+        pump(0.05)
+
+    def click(self, row, state=0, kind=None):
+        """A left click on visible row row, as the tree would get it."""
+        Gtk, Gdk = ui.Gtk, ui.Gdk
+        w = self.w
+        rect = w.tree.get_background_area(Gtk.TreePath.new_from_indices([row - w.top]), w.row_col)
+        ev = types.SimpleNamespace(x=rect.x + 40, y=rect.y + rect.height / 2, button=1, state=state,
+                                   type=kind or Gdk.EventType.BUTTON_PRESS)
+        w.on_button(w.tree, ev)
+        w.on_button_release(w.tree, types.SimpleNamespace(button=1))
+
+    def test_shift_ctrl_select_all_and_status(self):
+        w = self.window()
+        Gdk = ui.Gdk
+        self.type('report')
+        self.assertEqual(w.count(), 3)
+        self.assertEqual(w.sel.count(), 1)
+        self.assertFalse(w.pv_multi.get_visible())
+        self.assertTrue(w.on_entry_key(w.entry, key(Gdk.KEY_Down, Gdk.ModifierType.SHIFT_MASK)))
+        self.assertEqual((w.cur, w.sel.count()), (1, 2))
+        self.assertIn('2 selected', w.status.get_text())
+        self.assertTrue(w.pv_multi.get_visible())
+        self.assertFalse(w.pv_item.get_visible())
+        self.assertEqual(w.pv_multi_title.get_text(), '2 selected')
+        self.assertIn('2 files, 0 folders', w.pv_multi_text.get_text())
+        self.assertEqual(len(w.tree.get_selection().get_selected_rows()[1]), 2)
+        w.copy_path()
+        pump(0.05)
+        self.assertEqual(ui.Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text().split('\n'),
+                         w.selected_paths())
+        self.assertEqual(w.status.get_text(), '2 paths copied')
+        self.assertFalse(w.on_entry_key(w.entry, key(Gdk.KEY_a, Gdk.ModifierType.CONTROL_MASK)))   # text
+        self.assertTrue(w.on_tree_key(w.tree, key(Gdk.KEY_a, Gdk.ModifierType.CONTROL_MASK)))
+        self.assertTrue(w.sel.is_all(3))
+        w.on_tree_key(w.tree, key(Gdk.KEY_space, Gdk.ModifierType.CONTROL_MASK))     # takes the focused row out
+        self.assertEqual(w.sel.count(), 2)
+        self.assertNotIn(w.cur, w.sel)
+        w.on_tree_key(w.tree, key(Gdk.KEY_Down))                                   # a plain move: one row
+        self.assertEqual(w.sel.count(), 1)
+        w.select_all()
+        w.select_none()
+        self.assertEqual(w.sel.ranges, [(w.cur, w.cur + 1)])
+        w.select_all()
+        self.type('re')                       # another search starts again with the first row
+        self.assertEqual((w.cur, w.sel.count()), (0, 1))
+        self.assertNotIn('selected', w.status.get_text())
+
+    def test_clicks_with_ctrl_and_shift(self):
+        w = self.window()
+        Gdk = ui.Gdk
+        self.type('report')
+        pump(0.1)
+        self.click(0)
+        self.click(2, Gdk.ModifierType.CONTROL_MASK)
+        self.assertEqual(list(w.sel.rows()), [0, 2])
+        self.click(1, Gdk.ModifierType.SHIFT_MASK)            # from the anchor (row 2)
+        self.assertEqual(list(w.sel.rows()), [1, 2])
+        rect = w.tree.get_background_area(ui.Gtk.TreePath.new_from_indices([2]), w.row_col)
+        w.on_button(w.tree, types.SimpleNamespace(x=40, y=rect.y + 5, button=1, state=0,
+                                                  type=Gdk.EventType.BUTTON_PRESS))
+        self.assertEqual(w.sel.count(), 2)                    # a selected row: a drag would take both
+        uris = []
+        sd = types.SimpleNamespace(get_target=lambda: types.SimpleNamespace(name=lambda: 'text/uri-list'),
+                                   set_uris=uris.extend)
+        w.on_drag_data_get(w.tree, None, sd, 0, 0)
+        self.assertEqual(uris, [ui.file_uri(p) for p in w.selected_paths()])
+        w.on_button_release(w.tree, types.SimpleNamespace(button=1))
+        self.assertEqual(list(w.sel.rows()), [2])            # no drag: the plain click selects it alone
+        menus = []
+        w.popup_menu = menus.append
+        w.sel.set_rows([0, 2])
+        w.on_button(w.tree, types.SimpleNamespace(x=40, y=rect.y + 5, button=3, state=0,
+                                                  type=Gdk.EventType.BUTTON_PRESS))
+        self.assertEqual((len(menus), list(w.sel.rows())), (1, [0, 2]))   # right-click in the selection keeps it
+        rect1 = w.tree.get_background_area(ui.Gtk.TreePath.new_from_indices([1]), w.row_col)
+        w.on_button(w.tree, types.SimpleNamespace(x=40, y=rect1.y + 5, button=3, state=0,
+                                                  type=Gdk.EventType.BUTTON_PRESS))
+        self.assertEqual(list(w.sel.rows()), [1])
+
+    def test_selection_kept_over_refresh_and_filters(self):
+        w = self.window()
+        self.type('report')
+        w.sel.set_range(0, 2)
+        chosen = set(w.selected_paths())
+        w.run_search(keep=True)               # a file change or another order: the same rows stay
+        self.assertEqual(set(w.selected_paths()), chosen)
+        self.assertEqual(w.sel.count(), 3)
+        w.sel.set_rows([0, 1])
+        kept = set(w.selected_paths())
+        w.set_filter(type_='doc')
+        self.assertEqual(set(w.selected_paths()), kept & {w.result.path(w.rk(i)) for i in range(w.count())})
+        w.set_sort('name', False)
+        self.assertEqual(set(w.selected_paths()), kept & {w.result.path(w.rk(i)) for i in range(w.count())})
+
+    def test_several_rows_open_locate_and_copy_files(self):
+        w = self.window()
+        self.type('report')
+        opened, located, asked = [], [], []
+        w.open_uri = opened.append
+        w.show_in_file_manager = lambda p: located.append(p) or True
+        w.confirm = lambda text, detail, ok, cb: asked.append(text) or cb(True)
+        w.select_all()
+        paths = w.selected_paths()
+        w.open_current()
+        self.assertEqual(opened, [ui.file_uri(p) for p in paths])
+        self.assertEqual(asked, [])                          # up to OPEN_MANY at once without asking
+        w.open_folder()
+        self.assertEqual(located, [paths])
+        w.copy_file()
+        pump(0.05)
+        self.assertEqual(self.clipboard('x-special/gnome-copied-files'),
+                         ('copy\n' + '\n'.join(ui.file_uri(p) for p in paths)).encode())
+        self.assertEqual(w.status.get_text().split(';')[0], '3 items copied')
+        ui.OPEN_MANY, old = 2, ui.OPEN_MANY
+        try:
+            w.open_current()
+        finally:
+            ui.OPEN_MANY = old
+        self.assertEqual(asked, ['Open 3 items?'])
+
+    def md_files(self):
+        touch(os.path.join(self.root, 'mdx', 'mdx-a.txt'), 'hello\n# Title\n'.encode())
+        touch(os.path.join(self.root, 'mdx', 'mdx-b.py'), b'print(1)\n')
+        touch(os.path.join(self.root, 'mdx', 'mdx-c.bin'), b'\0\1\2')
+
+    def test_copy_markdown(self):
+        self.md_files()
+        w = self.window()
+        self.type('mdx-')
+        w.select_all()
+        details = []
+        w.show_details = lambda title, text: details.append((title, text))
+        w.on_tree_key(w.tree, key(ui.Gdk.KEY_M, ui.Gdk.ModifierType.CONTROL_MASK | ui.Gdk.ModifierType.SHIFT_MASK))
+        self.wait_job()
+        text = ui.Gtk.Clipboard.get(ui.Gdk.SELECTION_CLIPBOARD).wait_for_text()
+        self.assertIn('# mdx-a.txt\n\nPath: ' + os.path.join(self.root, 'mdx', 'mdx-a.txt'), text)
+        self.assertIn('hello\n## Title', text)                 # headings one level down
+        self.assertIn('```python\nprint(1)\n```', text)
+        self.assertNotIn('mdx-c.bin', text)
+        self.assertEqual(w.status.get_text(), 'Markdown of 2 files copied, 1 skipped')
+        w.status_btn.clicked()
+        self.assertEqual(details, [('1 files were not converted',
+                                    os.path.join(self.root, 'mdx', 'mdx-c.bin') + ': not a text file')])
+
+    def test_copy_markdown_limit_cancel_and_save(self):
+        self.md_files()
+        w = self.window()
+        self.type('mdx-')
+        w.select_all()
+        old = ui.md.CLIPBOARD_LIMIT
+        ui.md.CLIPBOARD_LIMIT = 120
+        try:
+            w.copy_md()
+            self.wait_job()
+        finally:
+            ui.md.CLIPBOARD_LIMIT = old
+        self.assertIn('not copied', w.status.get_text())
+        target = os.path.join(self.tmp, 'out.md')
+        w.pick_save = lambda name, cb: (self.assertTrue(name.endswith('.md')), cb(target))
+        w.save_md()
+        self.wait_job()
+        with open(target, encoding='utf-8') as f:
+            saved = f.read()
+        self.assertEqual(saved.count('\n---\n'), 1)
+        self.assertTrue(w.status.get_text().startswith('Markdown of 2 files saved'))
+        w.pick_save = lambda name, cb: cb(None)               # cancelled in the dialog: nothing runs
+        w.save_md()
+        self.assertIsNone(w.job)
+        gate = threading.Event()
+        real = ui.md.body_of
+        ui.md.body_of = lambda p: gate.wait(5) and real(p)
+        try:
+            w.copy_md()
+            self.assertTrue(pump(until=lambda: w.status_btn.get_visible()))
+            self.assertEqual(w.status_btn.get_label(), 'Cancel')
+            self.assertTrue(w.status.get_text().startswith('Converting 1/3'))
+            w.copy_md()                                       # one file operation at a time
+            self.assertTrue(w.status.get_text().startswith('The previous operation is still running'))
+            w.status_btn.clicked()
+            gate.set()
+            self.wait_job()
+        finally:
+            ui.md.body_of = real
+        self.assertEqual(w.status.get_text(), 'Cancelled; nothing was copied or saved')
+
+    def test_trash(self):
+        w = self.window()
+        trashed, asked = [], []
+
+        def fake_trash(path):
+            if path.endswith('notes.txt'):
+                raise ui.GLib.Error('no Trash here')
+            trashed.append(path)
+            shutil.move(path, os.path.join(self.tmp, os.path.basename(path)))
+        w.trash_file = fake_trash
+        w.confirm = lambda text, detail, ok, cb: asked.append((text, detail, ok)) or cb(True)
+        self.type('b.txt')
+        self.assertFalse(w.on_entry_key(w.entry, key(ui.Gdk.KEY_Delete)))    # Delete edits the search box
+        w.on_tree_key(w.tree, key(ui.Gdk.KEY_Delete))                         # one file: no question
+        self.wait_job()
+        self.assertEqual(asked, [])
+        self.assertEqual(trashed, [os.path.join(self.root, 'b.txt')])
+        self.assertEqual(w.status.get_text(), 'Moved to the Trash: b.txt')
+        self.assertEqual(w.count(), 0)                        # gone from the index at once
+        self.type('docs')
+        w.set_filter(type_='folder')
+        name = os.path.basename(w.current_path())
+        w.trash()                                             # a folder: asked
+        self.assertEqual(asked[0][0], 'Move %s to the Trash?' % name)
+        self.assertIn('everything in it', asked[0][1])
+        self.wait_job()
+        self.type('.txt')
+        w.select_all()
+        n = w.sel.count()
+        w.trash()
+        self.wait_job()
+        self.assertEqual(asked[1][0], 'Move %d items to the Trash?' % n)
+        self.assertIn('notes.txt', asked[1][1]) if n <= ui.NAMES_SHOWN else None
+
+    def test_trash_partial_failure_lists_reasons(self):
+        w = self.window()
+        details = []
+        w.show_details = lambda title, text: details.append((title, text))
+        w.confirm = lambda text, detail, ok, cb: cb(True)
+
+        def fake_trash(path):
+            if path.endswith('notes.txt'):
+                raise ui.GLib.Error('no Trash here')
+        w.trash_file = fake_trash
+        self.type('.txt')
+        w.select_all()
+        w.trash()
+        self.wait_job()
+        self.assertTrue(w.status.get_text().endswith('1 failed'))
+        w.status_btn.clicked()
+        self.assertEqual(details[0][1], os.path.join(self.root, 'docs', 'notes.txt') + ': no Trash here')
+
+    def test_real_trash_goes_to_the_trash_folder(self):
+        data = os.path.join(self.tmp, 'data')
+        victim = os.path.join(self.tmp, 'victim.txt')
+        touch(victim, b'x')
+        import subprocess
+        code = ('import sys; sys.path.insert(0, %r); import find_fast_gtk as ui; ui.load_gi(); '
+                'ui.Window.trash_file(None, %r)' % (ROOT, victim))
+        r = subprocess.run([sys.executable, '-c', code], env=dict(os.environ, XDG_DATA_HOME=data),
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(victim))
+        self.assertTrue(os.path.exists(os.path.join(data, 'Trash', 'files', 'victim.txt')))
+        self.assertTrue(os.path.exists(os.path.join(data, 'Trash', 'info', 'victim.txt.trashinfo')))
+
+    def test_cut_and_paste(self):
+        w = self.window()
+        Gdk = ui.Gdk
+        notes = os.path.join(self.root, 'docs', 'notes.txt')
+        self.type('notes')
+        w.entry.select_region(0, 2)
+        self.assertFalse(w.on_entry_key(w.entry, key(Gdk.KEY_x, Gdk.ModifierType.CONTROL_MASK)))  # the text
+        w.entry.select_region(0, 0)
+        self.assertTrue(w.on_entry_key(w.entry, key(Gdk.KEY_x, Gdk.ModifierType.CONTROL_MASK)))
+        pump(0.05)
+        self.assertEqual(self.clipboard('x-special/gnome-copied-files'), b'cut\n' + ui.file_uri(notes).encode())
+        self.assertFalse(w.store[0][ui.COL_LIVE])                        # drawn dimmed
+        self.assertIn('1 items cut; select the target folder and press Ctrl+V', w.status.get_text())
+        self.type('pics')
+        self.assertIn('items cut', w.status.get_text())                  # kept over searches
+        self.assertFalse(w.on_entry_key(w.entry, key(Gdk.KEY_v, Gdk.ModifierType.CONTROL_MASK)))  # text paste
+        w.popup_menu(None)
+        self.assertTrue(w.menu_items['paste'].get_visible())
+        self.assertEqual(w.menu_items['paste'].get_label(), 'Paste into pics')
+        w.menu.popdown()
+        located = []
+        w.show_in_file_manager = lambda p: located.append(p) or True
+        w.on_tree_key(w.tree, key(Gdk.KEY_v, Gdk.ModifierType.CONTROL_MASK))
+        self.wait_job()
+        moved = os.path.join(self.root, 'pics', 'notes.txt')
+        self.assertTrue(os.path.exists(moved))
+        self.assertFalse(os.path.exists(notes))
+        self.assertEqual(w.status.get_text(), '1 items moved to pics')
+        self.assertEqual(w.cut_paths, set())
+        w.status_btn.clicked()
+        self.assertEqual(located, [moved])
+        self.type('notes')
+        self.assertEqual(w.selected_paths(), [moved])                   # the index knows at once
+
+    def test_copy_paste_clash_and_refusals(self):
+        w = self.window()
+        chosen = []
+        w.choose = lambda text, detail, options, cb: chosen.append((text, detail)) or cb(self.answer)
+        self.type('IMG_0001')
+        w.copy_file()
+        self.answer = 'number'
+        w.paste()                                             # into its own folder: a numbered copy
+        self.wait_job()
+        self.assertEqual(chosen, [('1 items in pics have the same names', 'IMG_0001.jpg')])
+        self.assertTrue(os.path.exists(os.path.join(self.root, 'pics', 'IMG_0001 (2).jpg')))
+        self.answer = 'skip'
+        w.paste()
+        self.wait_job()
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'pics', 'IMG_0001 (3).jpg')))
+        self.assertTrue(w.status.get_text().endswith(', 1 skipped, 0 failed'))
+        self.answer = None                                    # cancelled
+        w.paste()
+        self.assertIsNone(w.job)
+        self.type('pics')
+        w.cut()
+        self.type('IMG_0001')                                 # a file inside the folder that was cut
+        w.paste()
+        self.assertTrue(w.status.get_text().startswith('Paste failed: a folder cannot go into itself'))
+        ui.Gtk.Clipboard.get(ui.Gdk.SELECTION_CLIPBOARD).set_text('plain text', -1)
+        pump(0.1)
+        self.assertEqual(w.cut_paths, set())                  # another owner: nothing waits to be pasted
+        w.paste()
+        self.assertTrue(w.status.get_text().startswith('Paste failed: there are no files on the clipboard'))
+
 
 RELEASE = ['find_fast.py', 'find_fast_core.py', 'find_fast_gtk.py', 'find_fast_web.py', 'find_fast.html',
+           'find_fast_md.py', 'find_fast_ops.py', 'doc2kb_core.py', 'DOC2KB_CORE_VERSION',
            '秒搜文件.desktop', 'install.sh', 'tool_upgrade.py', 'upgrade-keep.txt', 'TOOL_UPGRADE_VERSION',
            'README.md', 'README.zh-CN.md', 'LICENSE', 'CHANGELOG.md', 'VERSION']
 

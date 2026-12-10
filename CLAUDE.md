@@ -80,7 +80,7 @@ GTK 窗口：
 
 ## 提交与发版
 
-- 功能改动走 PR，PR 描述用中文写清改了什么、为什么改、如何验证。分支名不加 claude/ 前缀。
-- 提交作者用仓库所有者身份：Edi Xie <338403187+walkwithedi@users.noreply.github.com>；提交说明用中文，不加 Co-Authored-By、会话链接、「Generated with …」等署名行。
+- 功能改动走 PR，PR 描述用中文写清改了什么、为什么改、如何验证。
+- 提交说明用中文，不加 Co-Authored-By、会话链接、「Generated with …」等署名行。
 - 提交前运行 `python3 scripts/run_checks.py`（unittest、仓库检查、敏感扫描）。
 - 行为改动同步更新两份 README 与 CHANGELOG。`VERSION` 存版本号 X.Y.Z，`CHANGELOG.md` 须有对应小节；合并带版本变更的提交到 main 后，`.github/workflows/release.yml` 发布 `v<版本>` 并附 `find-fast-v<版本>.zip`。

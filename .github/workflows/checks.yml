@@ -91,6 +91,22 @@ jobs:
           else
             python scripts/check_tool_upgrade.py _master
           fi
+  doc2kb-copy:
+    # doc2kb_core.py must be the file of the walkwithedi/doc2kb release named in DOC2KB_CORE_VERSION
+    # (a public repository, read without a token).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Compare the copy
+        run: |
+          tag="v$(head -n 1 DOC2KB_CORE_VERSION)"
+          git clone --quiet --depth 1 --branch "$tag" https://github.com/walkwithedi/doc2kb _doc2kb
+          python scripts/check_doc2kb_copy.py _doc2kb
   bench:
     # Speed and memory on a synthetic index of a million entries (scripts/bench.py). Reported
     # in the job summary; the limits are checked by hand when a pull request changes the core.
