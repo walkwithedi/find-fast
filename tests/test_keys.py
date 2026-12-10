@@ -92,10 +92,16 @@ class AccelTest(unittest.TestCase):
             self.assertTrue(ui.is_fixed_key(key), key)
         for key in ('<Primary>Return', 'F5', '<Primary>c', ''):
             self.assertFalse(ui.is_fixed_key(key), key)
-        for key in ('F5', 'F12', '<Primary>c', '<Alt>x', '<Super>space', ''):
+        for key in ('F5', 'F12', '<Primary>c', '<Alt>x', '<Super>space', '', 'Delete', '<Shift>Delete'):
             self.assertTrue(ui.plain_key_ok(key), key)
-        for key in ('a', '<Shift>a', 'space', 'Delete'):
+        for key in ('a', '<Shift>a', 'space', 'BackSpace'):
             self.assertFalse(ui.plain_key_ok(key), key)
+        for key in ('Delete', '<Shift>Delete'):           # allowed, but in the result list only
+            self.assertTrue(ui.typing_key(key), key)
+        for key in ('<Primary>Delete', 'F5', '<Primary>v', ''):
+            self.assertFalse(ui.typing_key(key), key)
+        self.assertEqual(ui.KEY_DEFAULTS['trash'], 'Delete')
+        self.assertIn('paste', ui.LIST_ONLY_KEYS)
 
     def test_load_keys(self):
         c = core.Config('/nonexistent-dir/config.json', {'keys': {'locate': '<Alt>l', 'copy_file': 'Return',

@@ -10,8 +10,15 @@ type to search; Down moves into the list; Up/Down, Page Up/Down, Home/End move; 
 Menu or Shift+F10 opens the context menu; ? in an empty search box shows the shortcuts and the
 search syntax; Esc clears the search box, and when it is empty closes the window. Default shortcuts, changeable in Settings:
 Ctrl+Enter locates the item in the file manager; Ctrl+C copies the file itself, Ctrl+Shift+C its
-path; F5 rescans; Ctrl+, opens the settings; Ctrl+L goes to the search box. A global shortcut set
-in Settings runs `--toggle` through the desktop's custom shortcuts.
+path; Ctrl+X cuts and Ctrl+V (in the list) pastes files into the folder of the focused row;
+Ctrl+Shift+M copies the contents as Markdown; Delete (in the list) moves to the Trash; F5 rescans;
+Ctrl+, opens the settings; Ctrl+L goes to the search box. A global shortcut set in Settings runs
+`--toggle` through the desktop's custom shortcuts.
+
+Several rows can be selected (Ctrl and Shift clicks, Shift with the moving keys, Ctrl+A in the
+list); the selection (Selection) is kept as ranges of view rows, apart from the tree, which only
+shows it for the visible rows. Every action works on all selected rows. File operations and the
+Markdown conversion run in a background thread, one at a time, with a Cancel button in the status bar.
 """
 import bisect
 import json
@@ -27,6 +34,8 @@ import time
 import urllib.parse
 
 import find_fast_core as core
+import find_fast_md as md
+import find_fast_ops as ops
 
 try:
     import tool_upgrade
@@ -43,6 +52,11 @@ CHANGE_THROTTLE = 1.0           # seconds between result refreshes caused by fil
 WHEEL_ROWS = 3
 CONFIRM_LINES, CONFIRM_CHARS = 12, 600    # a confirmation text beyond these scrolls
 CONFIRM_HEIGHT = 360
+OPEN_MANY = 10                  # opening more items than this at once is confirmed first
+NAMES_SHOWN = 5                 # names listed in a confirmation; the rest are counted
+KEEP_SELECTED = 50000           # a larger selection is not carried over when the result changes
+KEEP_SCAN = 200000              # nor into a result larger than this (rows are compared by path)
+SUM_LIMIT = 100000              # sizes of larger selections are not added up in the details panel
 HINT_GAP = 80       # pixels kept free between the search hint and the state text: icons and margins
 
 UI = {
@@ -96,7 +110,7 @@ UI = {
         'key_copy_file': '复制文件', 'key_copy_path': '复制路径', 'key_settings': '打开设置', 'key_rescan': '重新扫描',
         'key_focus': '聚焦搜索框',
         'key_fixed': '{key} 是列表操作用的固定键（方向键、回车、Esc 等），不能设置为快捷键',
-        'key_plain': '{key} 没有 Ctrl、Alt 或 Super，会和输入冲突；请加上修饰键，或用 F1 至 F12',
+        'key_plain': '{key} 没有 Ctrl、Alt 或 Super，会和输入冲突；请加上修饰键，或用 F1 至 F12、Delete',
         'key_dup': '保存失败：「{a}」与「{b}」的快捷键相同。请改掉其中一个。',
         'key_taken': '{key} 已被桌面快捷键「{name}」占用',
         'key_manual': '没有找到可写入的桌面快捷键设置（需要麒麟 UKUI 或 GNOME，以及 gsettings）。唤起快捷键请在系统设置的自定义快捷键里添加，命令填：{command}',
@@ -130,6 +144,57 @@ UI = {
         'rollback_q': '会把当前 {cur} 换成上一版 {prev}，当前版本留作上一版，可再次退回。退回后窗口重新打开。',
         'rollback_ok': '退回到 {prev}', 'ok': '好',
         'upgrade_missing': '升级模块 tool_upgrade.py 缺失，请重新解压完整的工具目录',
+        'cut': '剪切', 'paste': '粘贴', 'paste_into': '粘贴到「{name}」', 'copy_md': '复制 Markdown',
+        'save_md': '保存 Markdown……', 'trash': '移到回收站', 'select_all': '全选', 'select_none': '取消选择',
+        'view': '查看', 'selected': '已选 {count} 项',
+        'pv_multi_detail': '文件 {files} 个，文件夹 {dirs} 个', 'pv_multi_size': '文件共 {size}',
+        'copied_paths': '已复制 {count} 个路径',
+        'copied_files': '已复制 {count} 项，可在文件管理器中粘贴，或在本窗口选中目标文件夹后粘贴',
+        'cut_note': '已剪切 {count} 项，选中目标文件夹后按 {key} 粘贴',
+        'cut_note_menu': '已剪切 {count} 项，在目标文件夹上右键选「粘贴到」',
+        'open_many_q': '打开 {count} 项？', 'open_many_detail': '会用各自的默认程序逐个打开这 {count} 项。',
+        'open_many_btn': '打开 {count} 项', 'open_some_failed': '已打开 {ok} 项，{bad} 项打开失败',
+        'trash_q': '把 {count} 项移到回收站？', 'trash_q_one': '把「{name}」移到回收站？',
+        'trash_more': '等 {count} 项', 'trash_dirs': '含 {count} 个文件夹及其中全部内容。',
+        'trash_dir_one': '这是一个文件夹，其中全部内容会一起移入。',
+        'trash_restore': '可在文件管理器的回收站里还原。', 'trash_btn': '移到回收站',
+        'trashing': '正在移到回收站 {i}/{n}……', 'trashed': '已移到回收站：{name}',
+        'trashed_n': '已把 {count} 项移到回收站',
+        'trash_partial': '已把 {ok} 项移到回收站，{bad} 项失败',
+        'trash_failed': '移到回收站失败：{error}。这个位置可能没有回收站，请在文件管理器中处理。',
+        'trash_fail_title': '{count} 项没有移到回收站',
+        'md_progress': '正在转换 {i}/{n}：{name}……', 'md_copied': '已复制 {count} 个文件的 Markdown',
+        'md_skipped': '，跳过 {count} 个', 'md_left': '；内容超过 {mb} MB，其余 {count} 个没有复制，可用「保存 Markdown……」保存',
+        'md_none': '复制 Markdown 失败：所选文件都不能转换。点「查看」了解原因。',
+        'md_none_save': '保存失败：所选文件都不能转换。点「查看」了解原因。',
+        'md_saved': '已保存 Markdown（{count} 个文件）：{path}',
+        'md_save_failed': '保存失败：{error}。请换一个位置再试。',
+        'md_many_q': '转换 {count} 个文件？', 'md_many_detail': '文件较多，转换需要一些时间，期间可在状态栏取消。',
+        'md_many_btn': '转换', 'md_cancelled': '已取消，没有复制或保存任何内容',
+        'md_fail_title': '{count} 个文件没有转换', 'md_save_title': '保存 Markdown', 'md_filter': 'Markdown 文件',
+        'md_default_name': 'Markdown 汇总', 'md_left_reason': '超过剪贴板上限，没有复制',
+        'skip_folder': '文件夹不转换', 'skip_image': '图片不转换', 'skip_archive': '压缩包请先解压',
+        'skip_media': '音视频不转换', 'skip_binary': '不是文本文件', 'skip_too_big': '文本文件超过 {detail} MB',
+        'skip_pdftotext': '读取 PDF 需要 pdftotext（poppler-utils），本机没有安装',
+        'skip_no_core': '缺少同目录的 doc2kb_core.py，请重新解压完整的工具目录',
+        'skip_failed': '转换失败：{detail}', 'skip_empty': '没有取出文字（可能是扫描件或图片）',
+        'skip_gone': '文件已不存在', 'skip_unreadable': '无法读取：{detail}',
+        'paste_none': '粘贴失败：剪贴板里没有文件。请先剪切或复制文件。',
+        'paste_no_target': '粘贴失败：没有选中目标。请先搜索并选中目标文件夹或其中的文件。',
+        'paste_inside': '粘贴失败：不能把文件夹放进它自己或其中的文件夹。请换一个目标文件夹。',
+        'paste_gone': '粘贴失败：剪贴板里的文件已不存在。请重新剪切或复制。',
+        'paste_same': '这些项已在「{folder}」里，没有移动',
+        'paste_clash_q': '「{folder}」里已有 {count} 项同名', 'keep_both': '保留两者（加序号）', 'skip_these': '跳过这些',
+        'pasting_cut': '正在移动 {i}/{n}……', 'pasting_copy': '正在复制 {i}/{n}……',
+        'moved': '已移动 {count} 项到「{folder}」', 'copied_into': '已复制 {count} 项到「{folder}」',
+        'paste_more': '，跳过 {skipped} 项，{bad} 项失败', 'paste_fail_title': '{count} 项没有完成',
+        'paste_cancelled': '已取消；已完成 {count} 项', 'reason_inside': '不能放进它自己或其中的文件夹',
+        'reason_gone': '已不存在', 'reason_skipped': '同名，已跳过', 'reason_same': '已在目标文件夹里',
+        'job_busy': '正在处理上一个操作，请等它完成或在状态栏取消',
+        'key_cut': '剪切', 'key_paste': '粘贴文件（只在结果列表里）', 'key_copy_md': '复制 Markdown',
+        'key_trash': '移到回收站（只在结果列表里）',
+        'keys_extend': '扩展选择', 'keys_toggle_sel': '加选或取消当前项', 'keys_click': 'Ctrl+点击 / Shift+点击',
+        'keys_click_what': '多选',
     },
     'en': {
         'search': 'Search names and folders... (press ? for the syntax)',
@@ -187,7 +252,8 @@ UI = {
         'key_copy_path': 'Copy path', 'key_settings': 'Open settings', 'key_rescan': 'Rescan',
         'key_focus': 'Go to the search box',
         'key_fixed': '{key} is used by the list (arrows, Enter, Esc and the like) and cannot be a shortcut',
-        'key_plain': '{key} has no Ctrl, Alt or Super and would take over typing; add a modifier or use F1 to F12',
+        'key_plain': '{key} has no Ctrl, Alt or Super and would take over typing; add a modifier or use F1 to F12 '
+                     'or Delete',
         'key_dup': 'Save failed: {a} and {b} have the same shortcut. Change one of them.',
         'key_taken': '{key} is already a desktop shortcut ({name})',
         'key_manual': 'No desktop shortcut settings this tool can write to were found (UKUI or GNOME with gsettings '
@@ -229,6 +295,59 @@ UI = {
                       'previous one, so this can be undone. The window opens again afterwards.',
         'rollback_ok': 'Roll back to {prev}', 'ok': 'OK',
         'upgrade_missing': 'The upgrade module tool_upgrade.py is missing; unpack the whole tool folder again',
+        'cut': 'Cut', 'paste': 'Paste', 'paste_into': 'Paste into {name}', 'copy_md': 'Copy Markdown',
+        'save_md': 'Save Markdown…', 'trash': 'Move to Trash', 'select_all': 'Select all', 'select_none': 'Select none',
+        'view': 'Details', 'selected': '{count} selected',
+        'pv_multi_detail': '{files} files, {dirs} folders', 'pv_multi_size': 'Files: {size} in all',
+        'copied_paths': '{count} paths copied',
+        'copied_files': '{count} items copied; paste them in a file manager, or select a target folder here and paste',
+        'cut_note': '{count} items cut; select the target folder and press {key} to paste',
+        'cut_note_menu': '{count} items cut; right-click the target folder and choose Paste into',
+        'open_many_q': 'Open {count} items?', 'open_many_detail': 'Each of the {count} items opens in its default program.',
+        'open_many_btn': 'Open {count} items', 'open_some_failed': '{ok} opened, {bad} could not be opened',
+        'trash_q': 'Move {count} items to the Trash?', 'trash_q_one': 'Move {name} to the Trash?',
+        'trash_more': 'and {count} more', 'trash_dirs': 'This includes {count} folders with everything in them.',
+        'trash_dir_one': 'This is a folder; everything in it goes too.',
+        'trash_restore': 'They can be restored from the Trash in a file manager.', 'trash_btn': 'Move to Trash',
+        'trashing': 'Moving to the Trash {i}/{n}...', 'trashed': 'Moved to the Trash: {name}',
+        'trashed_n': '{count} items moved to the Trash',
+        'trash_partial': '{ok} items moved to the Trash, {bad} failed',
+        'trash_failed': 'Move to Trash failed: {error}. This place may have no Trash; handle it in a file manager.',
+        'trash_fail_title': '{count} items were not moved to the Trash',
+        'md_progress': 'Converting {i}/{n}: {name}...', 'md_copied': 'Markdown of {count} files copied',
+        'md_skipped': ', {count} skipped', 'md_left': '; over {mb} MB, so {count} more were not copied; use Save Markdown… for them',
+        'md_none': 'Copy Markdown failed: none of the selected files can be converted. Choose Details for the reasons.',
+        'md_none_save': 'Save failed: none of the selected files can be converted. Choose Details for the reasons.',
+        'md_saved': 'Markdown of {count} files saved: {path}',
+        'md_save_failed': 'Save failed: {error}. Choose another place and try again.',
+        'md_many_q': 'Convert {count} files?', 'md_many_detail': 'That takes a while; it can be cancelled in the status bar.',
+        'md_many_btn': 'Convert', 'md_cancelled': 'Cancelled; nothing was copied or saved',
+        'md_fail_title': '{count} files were not converted', 'md_save_title': 'Save Markdown', 'md_filter': 'Markdown files',
+        'md_default_name': 'Markdown', 'md_left_reason': 'over the clipboard limit, not copied',
+        'skip_folder': 'folders are not converted', 'skip_image': 'pictures are not converted',
+        'skip_archive': 'unpack archives first', 'skip_media': 'audio and video are not converted',
+        'skip_binary': 'not a text file', 'skip_too_big': 'text file over {detail} MB',
+        'skip_pdftotext': 'reading PDF needs pdftotext (poppler-utils), which is not installed',
+        'skip_no_core': 'doc2kb_core.py is missing; unpack the whole tool folder again',
+        'skip_failed': 'conversion failed: {detail}', 'skip_empty': 'no text found (a scan or a picture?)',
+        'skip_gone': 'the file no longer exists', 'skip_unreadable': 'cannot be read: {detail}',
+        'paste_none': 'Paste failed: there are no files on the clipboard. Cut or copy files first.',
+        'paste_no_target': 'Paste failed: nothing is selected. Search for the target folder, or a file in it, and select it.',
+        'paste_inside': 'Paste failed: a folder cannot go into itself or a folder inside it. Choose another target.',
+        'paste_gone': 'Paste failed: the files on the clipboard no longer exist. Cut or copy them again.',
+        'paste_same': 'These items are in {folder} already; nothing was moved',
+        'paste_clash_q': '{count} items in {folder} have the same names', 'keep_both': 'Keep both (numbered)',
+        'skip_these': 'Skip these',
+        'pasting_cut': 'Moving {i}/{n}...', 'pasting_copy': 'Copying {i}/{n}...',
+        'moved': '{count} items moved to {folder}', 'copied_into': '{count} items copied to {folder}',
+        'paste_more': ', {skipped} skipped, {bad} failed', 'paste_fail_title': '{count} items were not done',
+        'paste_cancelled': 'Cancelled; {count} items were done', 'reason_inside': 'cannot go into itself',
+        'reason_gone': 'no longer exists', 'reason_skipped': 'same name, skipped', 'reason_same': 'already in the target folder',
+        'job_busy': 'The previous operation is still running; wait for it or cancel it in the status bar',
+        'key_cut': 'Cut', 'key_paste': 'Paste files (in the result list only)', 'key_copy_md': 'Copy Markdown',
+        'key_trash': 'Move to Trash (in the result list only)',
+        'keys_extend': 'Extend the selection', 'keys_toggle_sel': 'Add or remove the current item',
+        'keys_click': 'Ctrl+click / Shift+click', 'keys_click_what': 'Select several',
     },
 }
 # clipboard formats offered by "copy file": file managers paste the file, other programs the path
@@ -282,12 +401,17 @@ label.ff-dot.error { color: @error_color; }
 
 KEY_DEFAULTS = {
     'locate': '<Primary>Return', 'open': '', 'copy_file': '<Primary>c', 'copy_path': '<Primary><Shift>c',
+    'cut': '<Primary>x', 'paste': '<Primary>v', 'copy_md': '<Primary><Shift>m', 'trash': 'Delete',
     'settings': '<Primary>comma', 'rescan': 'F5', 'focus': '<Primary>l', 'toggle': '',
 }
 DEFAULT_TOGGLE = '<Primary><Alt>space'     # written into the desktop once when no global shortcut was ever set
-KEY_ORDER = ('toggle', 'locate', 'open', 'copy_file', 'copy_path', 'settings', 'rescan', 'focus')
-LIST_KEYS = ('locate', 'open', 'copy_file', 'copy_path')        # act on the selected row (or the first one)
-COPY_KEYS = ('copy_file', 'copy_path')      # in the search box these leave selected text to the box
+KEY_ORDER = ('toggle', 'locate', 'open', 'copy_file', 'copy_path', 'cut', 'paste', 'copy_md', 'trash', 'settings',
+             'rescan', 'focus')
+# act on the selected rows (or the first one)
+LIST_KEYS = ('locate', 'open', 'copy_file', 'copy_path', 'cut', 'paste', 'copy_md', 'trash')
+COPY_KEYS = ('copy_file', 'copy_path', 'cut')     # in the search box these leave selected text to the box
+LIST_ONLY_KEYS = ('paste',)     # never from the search box: there Ctrl+V pastes text
+EDIT_KEYS = ('delete',)         # keys without a modifier that do not type: allowed, but only in the list
 FIXED_KEYS = {'up', 'down', 'left', 'right', 'return', 'kp_enter', 'escape', 'page_up', 'page_down',
               'home', 'end', 'tab', 'iso_left_tab'}
 _MOD_NAMES = {'primary': 'Primary', 'control': 'Primary', 'ctrl': 'Primary', 'ctl': 'Primary', 'shift': 'Shift',
@@ -349,13 +473,23 @@ def load_keys(config):
 
 
 def plain_key_ok(accel):
-    """A shortcut needs Ctrl, Alt or Super, or a function key: a plain key would take over typing."""
+    """A shortcut needs Ctrl, Alt or Super, or a function key: a plain key would take over typing.
+    Delete is allowed too; such keys act in the result list only (typing_key)."""
     c = canonical_accel(accel)
     if not c:
         return True
     if any(m in c for m in ('<Primary>', '<Alt>', '<Super>')):
         return True
-    return re.fullmatch(r'(?:<[^>]+>)*f([1-9]|1[0-9]|2[0-4])', c) is not None
+    return re.fullmatch(r'(?:<[^>]+>)*(f([1-9]|1[0-9]|2[0-4])|%s)' % '|'.join(EDIT_KEYS), c) is not None
+
+
+def typing_key(accel):
+    """True for a shortcut without Ctrl, Alt or Super that is not a function key (Delete): in the
+    search box it keeps its editing meaning, so it acts in the result list only."""
+    c = canonical_accel(accel)
+    if not c or any(m in c for m in ('<Primary>', '<Alt>', '<Super>')):
+        return False
+    return re.fullmatch(r'(?:<[^>]+>)*f([1-9]|1[0-9]|2[0-4])', c) is None
 
 
 def key_clashes(keys):
@@ -634,6 +768,7 @@ COL_TIP = 5                     # store column holding the row's tooltip
 COL_TAG = 6                     # store column holding the similar-version tag
 COL_MAIN = 7                    # store column holding the name over the folder (Pango markup)
 COL_META = 8                    # store column holding the size over the time (Pango markup)
+COL_LIVE = 9                    # store column: False for a row that was cut (drawn dimmed)
 VERSIONS_SYNC = 5000            # results up to this size are grouped at once, larger ones in the background
 DEFAULT_DESC = {'name': False, 'path': False, 'size': True, 'mtime': True}
 
@@ -698,6 +833,86 @@ def meta_markup(size_text, time_text):
                                                                   core._escape_pango(time_text))
 
 
+class Selection:
+    """The selected rows of the view, as sorted half-open ranges [(start, end)], so that selecting
+    every row of a large result stores one range. The anchor is the row a Shift selection extends
+    from. Needs no GTK."""
+
+    def __init__(self):
+        self.ranges = []
+        self.anchor = -1
+
+    def clear(self):
+        self.ranges = []
+
+    def set_one(self, i):
+        self.ranges = [(i, i + 1)] if i >= 0 else []
+        self.anchor = i
+
+    def set_range(self, a, b):
+        """Exactly the rows from a to b (either order, both included); the anchor stays."""
+        lo, hi = min(a, b), max(a, b)
+        self.ranges = [(lo, hi + 1)] if hi >= 0 else []
+
+    def select_all(self, n):
+        self.ranges = [(0, n)] if n > 0 else []
+
+    def is_all(self, n):
+        return n > 0 and self.ranges == [(0, n)]
+
+    def _find(self, i):
+        """Index of the range holding row i, or -1."""
+        k = bisect.bisect_right(self.ranges, (i, float('inf'))) - 1
+        return k if k >= 0 and self.ranges[k][0] <= i < self.ranges[k][1] else -1
+
+    def __contains__(self, i):
+        return self._find(i) >= 0
+
+    def add(self, i):
+        if i < 0 or i in self:
+            return
+        self.ranges.append((i, i + 1))
+        self._merge()
+
+    def remove(self, i):
+        k = self._find(i)
+        if k < 0:
+            return
+        a, b = self.ranges[k]
+        self.ranges[k:k + 1] = [r for r in ((a, i), (i + 1, b)) if r[0] < r[1]]
+
+    def toggle(self, i):
+        if i in self:
+            self.remove(i)
+        else:
+            self.add(i)
+        self.anchor = i
+
+    def set_rows(self, rows):
+        """Exactly these rows (any iterable of row numbers)."""
+        self.ranges = [(i, i + 1) for i in sorted(set(rows)) if i >= 0]
+        self._merge()
+
+    def _merge(self):
+        out = []
+        for a, b in sorted(self.ranges):
+            if out and a <= out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], b))
+            else:
+                out.append((a, b))
+        self.ranges = out
+
+    def count(self):
+        return sum(b - a for a, b in self.ranges)
+
+    def rows(self):
+        for a, b in self.ranges:
+            yield from range(a, b)
+
+    def first(self):
+        return self.ranges[0][0] if self.ranges else -1
+
+
 class Window:
     """The search window around an Index. Holds no GTK subclass so it can be built after gi is
     loaded lazily."""
@@ -744,6 +959,14 @@ class Window:
         self.empty_kind = None
         self.chips_sig = None
         self.syncing = False            # filter buttons being set from the code, not clicked
+        self.sel = Selection()          # the selected rows of the view; self.cur is the focused one
+        self.pending_collapse = None    # a click on a selected row: select only it when no drag follows
+        self.resync_id = None
+        self.clip_paths, self.clip_mode = [], 'copy'    # what this window put on the clipboard
+        self.cut_paths = set()          # cut and not pasted yet (rows drawn dimmed)
+        self.paste_ready = False        # the clipboard offers files
+        self.job = None                 # (thread, cancel event) of a file operation in the background
+        self.msg_action = None          # (message text, button label, callback) beside a message
         self.build()
 
     # ------------------------------------------------------------ layout
@@ -894,14 +1117,14 @@ class Window:
 
         # icon name, name, folder, size, time, tooltip (Pango markup), similar-version tag,
         # name over folder (markup), size over time (markup)
-        self.store = Gtk.ListStore(str, str, str, str, str, str, str, str, str)
+        self.store = Gtk.ListStore(str, str, str, str, str, str, str, str, str, bool)
         tv = self.tree = Gtk.TreeView(model=self.store)
         tv.set_has_tooltip(True)
         tv.connect('query-tooltip', self.on_query_tooltip)
         tv.set_enable_search(False)
         tv.set_headers_visible(False)
         tv.set_fixed_height_mode(True)
-        tv.get_selection().set_mode(Gtk.SelectionMode.SINGLE)
+        tv.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
         tv.set_vexpand(True)
         tv.set_hexpand(True)
         tv.get_accessible().set_name(t(lang, 'aria_results'))
@@ -913,11 +1136,13 @@ class Window:
         icon.set_property('stock-size', Gtk.IconSize.LARGE_TOOLBAR)
         col.pack_start(icon, False)
         col.add_attribute(icon, 'icon-name', 0)
+        col.add_attribute(icon, 'sensitive', COL_LIVE)
         main = self.main_cell = Gtk.CellRendererText()
         main.set_property('ellipsize', Pango.EllipsizeMode.END)
         main.set_property('yalign', 0.5)
         col.pack_start(main, True)
         col.add_attribute(main, 'markup', COL_MAIN)
+        col.add_attribute(main, 'sensitive', COL_LIVE)
         meta_col = self.meta_col = Gtk.TreeViewColumn()
         meta_col.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
         meta_col.set_fixed_width(META_WIDTH)
@@ -928,12 +1153,15 @@ class Window:
         meta.set_padding(10, 0)
         meta_col.pack_start(meta, True)
         meta_col.add_attribute(meta, 'markup', COL_META)
+        meta_col.add_attribute(meta, 'sensitive', COL_LIVE)
         tv.append_column(col)
         tv.append_column(meta_col)
         tv.connect('style-updated', lambda *_: self.on_style())
         tv.connect('scroll-event', self.on_scroll)
         tv.connect('key-press-event', self.on_tree_key)
         tv.connect('button-press-event', self.on_button)
+        tv.connect('button-release-event', self.on_button_release)
+        tv.connect('drag-begin', lambda *_: setattr(self, 'pending_collapse', None))
         tv.connect('row-activated', lambda *_: self.open_current())
         tv.get_selection().connect('changed', self.on_selection_changed)
         tv.enable_model_drag_source(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
@@ -979,6 +1207,12 @@ class Window:
         self.state = Gtk.Label(xalign=1)
         self.state.set_ellipsize(Pango.EllipsizeMode.START)
         bar.pack_start(self.status, False, True, 0)
+        self.status_btn = Gtk.Button()
+        self.status_btn.set_relief(Gtk.ReliefStyle.NONE)
+        self.status_btn.set_no_show_all(True)
+        self.status_btn.set_valign(Gtk.Align.CENTER)
+        self.status_btn.connect('clicked', self.on_status_button)
+        bar.pack_start(self.status_btn, False, False, 0)
         bar.set_center_widget(self.hints)
         bar.pack_end(self.state, False, True, 0)
         bar.pack_end(self.dot, False, False, 0)
@@ -988,10 +1222,15 @@ class Window:
         self.menu_items = {}
         for entry in (('open', 'open', self.open_current), ('locate', 'open_folder', self.open_folder),
                       ('copy_path', 'copy_path', self.copy_path), ('copy_file', 'copy_file', self.copy_file),
-                      None, ('exclude', 'exclude_parent', self.exclude_current),
+                      ('cut', 'cut', self.cut), ('copy_md', 'copy_md', self.copy_md),
+                      ('save_md', 'save_md', self.save_md), ('paste', 'paste', self.paste), None,
+                      ('select_all', 'select_all', self.select_all), ('select_none', 'select_none', self.select_none),
+                      None, ('trash', 'trash', self.trash), None,
+                      ('exclude', 'exclude_parent', self.exclude_current),
                       ('jump', 'jump_newest', self.jump_to_newest), None,
                       ('rescan', 'rescan', self.rescan)):
-            if entry is None:       # groups: open, copy / this folder, versions / the whole index
+            # groups: open, copy, paste / select / trash / this folder, versions / the whole index
+            if entry is None:
                 self.menu.append(Gtk.SeparatorMenuItem())
                 continue
             key, label, cb = entry
@@ -1004,6 +1243,10 @@ class Window:
         self.menu.connect('deactivate', lambda *_: GLib.idle_add(self.update_opacity))
 
         w.connect('delete-event', self.on_delete)
+        w.connect('selection-clear-event', self.on_clipboard_lost)
+        clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.clip_signal = clip.connect('owner-change', lambda *_: self.check_paste_ready())
+        w.connect('destroy', lambda *_: clip.disconnect(self.clip_signal))
         w.connect('destroy', lambda *_: setattr(self, 'closed', True))
         self.accel = None
         self.apply_keys(self.keys)
@@ -1013,6 +1256,7 @@ class Window:
         self.on_style()
         self.apply_layout()
         self.update_preview()
+        self.check_paste_ready()
         self.entry.grab_focus()
 
     def build_more_menu(self):
@@ -1160,9 +1404,12 @@ class Window:
         self.pv_open.connect('clicked', lambda *_: self.open_current())
         item.pack_start(self.pv_open, False, False, 0)
         acts = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
+        self.pv_buttons = {}
         for i, (label, cb) in enumerate((('open_folder', self.open_folder), ('copy_path', self.copy_path),
-                                         ('copy_file', self.copy_file))):
-            b = Gtk.Button(label=t(lang, label))
+                                         ('copy_file', self.copy_file), ('cut', self.cut),
+                                         ('copy_md', self.copy_md), ('save_md', self.save_md),
+                                         ('paste', self.paste), ('trash', self.trash))):
+            b = self.pv_buttons[label] = Gtk.Button(label=t(lang, label))
             b.connect('clicked', lambda _b, f=cb: f())
             acts.attach(b, i % 2, i // 2, 1, 1)
         item.pack_start(acts, False, False, 0)
@@ -1172,6 +1419,30 @@ class Window:
         item.pack_start(Gtk.Separator(), False, False, 4)
         item.pack_start(self.pv_keys, False, False, 0)
         panel.pack_start(item, False, False, 0)
+
+        multi = self.pv_multi = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.pv_multi_title = Gtk.Label(xalign=0)
+        self.pv_multi_title.get_style_context().add_class('ff-preview-name')
+        self.pv_multi_text = Gtk.Label(xalign=0)
+        self.pv_multi_text.set_line_wrap(True)
+        self.pv_multi_text.get_style_context().add_class('dim-label')
+        multi.pack_start(self.pv_multi_title, False, False, 0)
+        multi.pack_start(self.pv_multi_text, False, False, 0)
+        b = Gtk.Button(label=t(lang, 'open'))
+        b.get_style_context().add_class('suggested-action')
+        b.connect('clicked', lambda *_: self.open_current())
+        multi.pack_start(b, False, False, 0)
+        macts = Gtk.Grid(column_spacing=6, row_spacing=6, column_homogeneous=True)
+        self.pv_multi_buttons = {}
+        for i, (label, cb) in enumerate((('open_folder', self.open_folder), ('copy_path', self.copy_path),
+                                         ('copy_file', self.copy_file), ('cut', self.cut),
+                                         ('copy_md', self.copy_md), ('save_md', self.save_md),
+                                         ('trash', self.trash), ('select_none', self.select_none))):
+            b = self.pv_multi_buttons[label] = Gtk.Button(label=t(lang, label))
+            b.connect('clicked', lambda _b, f=cb: f())
+            macts.attach(b, i % 2, i // 2, 1, 1)
+        multi.pack_start(macts, False, False, 0)
+        panel.pack_start(multi, False, False, 0)
         side = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         side.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
         side.pack_start(outer, False, False, 0)
@@ -1600,9 +1871,12 @@ class Window:
         self.stop.set()
         self.win.hide()
         w = self.worker
-        if w is not None and w.is_alive():
+        job = self.job
+        if job is not None:
+            job[1].set()            # a file operation stops between files; a copy cut short is removed
+        if (w is not None and w.is_alive()) or (job is not None and job[0].is_alive()):
             def wait():
-                if w.is_alive():
+                if (w is not None and w.is_alive()) or (job is not None and job[0].is_alive()):
                     return True
                 self.quit()
                 return False
@@ -1825,12 +2099,14 @@ class Window:
         text = self.entry.get_text()
         if text != self.query and not keep:
             self.type, self.scope = 'all', ''
+        kept = self.save_selection(by_path=True) if keep else None
         self.query = text
         self.searches += 1
         try:
             result = self.index.search(self.query, self.sort, self.desc)
             self.clauses = core.parse_query(self.query, False, self.index.config.match_path())
-            self.message = self.pinned
+            if not keep:                # a refresh in place (file changes, another order) keeps a message
+                self.message = self.pinned
             self.set_qerror('')
         except core.QueryError as e:
             # the last result stays; the reason shows under the box
@@ -1841,11 +2117,12 @@ class Window:
         self.start_facets()
         self.view = core.build_view(result, self.type, self.scope) if (self.type != 'all' or self.scope) else None
         self.start_versions()
-        self.place_rows(keep_path, top)
+        self.place_rows(keep_path, top, kept)
         self.update_status()
 
-    def place_rows(self, keep_path=None, top=0):
-        """Show the rows of the view from the top (or keep_path where it is), selecting the first."""
+    def place_rows(self, keep_path=None, top=0, kept=None):
+        """Show the rows of the view from the top (or keep_path where it is), selecting the first;
+        kept: a selection from save_selection() to carry over."""
         n = self.count()
         self.top = max(0, min(top, n - self.rows))
         self.cur = 0 if n else -1
@@ -1856,9 +2133,54 @@ class Window:
                     break
             else:
                 self.cur = self.top if n else -1
+        self.sel.set_one(self.cur)
+        if kept is not None:
+            self.restore_selection(kept)
         self.sync_adjustment()
         self.fill()
         self.update_preview()
+
+    def save_selection(self, by_path=False):
+        """The selection of several rows, to carry over a change of the result or the filters:
+        'all', or the rows as result rows (by_path: as paths); None for one row or a large selection."""
+        n = self.count()
+        c = self.sel.count()
+        if c < 2:
+            return None
+        if self.sel.is_all(n):
+            return 'all'
+        if c > KEEP_SELECTED:
+            return None
+        rows = [self.rk(i) for i in self.sel.rows()]
+        return ('paths', {self.result.path(k) for k in rows}) if by_path else ('keys', set(rows))
+
+    def restore_selection(self, kept):
+        n = self.count()
+        if kept == 'all':
+            self.sel.select_all(n)
+        elif kept[0] == 'keys':
+            if self.view is None:
+                rows = [k for k in kept[1] if k < n]
+            else:
+                rows = []
+                for k in kept[1]:
+                    i = bisect.bisect_left(self.view, k)
+                    if i < n and self.view[i] == k:
+                        rows.append(i)
+            self.sel.set_rows(rows)
+        elif n <= KEEP_SCAN:
+            want, rows = kept[1], []
+            for i in range(n):
+                if self.result.path(self.rk(i)) in want:
+                    rows.append(i)
+                    if len(rows) == len(want):
+                        break
+            self.sel.set_rows(rows)
+        if self.sel.count() < 2:
+            self.sel.set_one(self.cur)
+        elif self.cur not in self.sel:
+            self.cur = self.sel.first()
+        self.sel.anchor = self.cur
 
     def set_qerror(self, text):
         self.qerror.set_text(text)
@@ -1903,8 +2225,11 @@ class Window:
             self.type = 'all'
         if self.result is None:
             return
+        kept = self.save_selection()
+        if kept == 'all':
+            kept = None         # all of one view is not all of another
         self.view = core.build_view(self.result, self.type, self.scope)
-        self.place_rows()
+        self.place_rows(kept=kept)
         self.update_status()
 
     def on_chip(self, button, key):
@@ -2099,6 +2424,7 @@ class Window:
             while len(store) > want:
                 store.remove(store.get_iter(len(store) - 1))
             lang, clauses, marks, now = self.lang, self.clauses, self.marks, time.time()
+            cut = self.cut_paths
             for j, i in enumerate(range(self.top, end)):
                 k = self.rk(i)
                 name, folder, size, mtime = res.row(k)
@@ -2112,22 +2438,33 @@ class Window:
                 values = [self.type_icons.get(kind, self.type_icons['other']), shown_name, shown_dir,
                           core.human_size(size), core.human_time(mtime), self.tooltip(k, name, folder), tag,
                           row_markup(shown_name, core.short_dir(shown_dir), clauses, tag, marks, lang),
-                          meta_markup(size_text, short_time)]
+                          meta_markup(size_text, short_time),
+                          not cut or res.path(k) not in cut]
                 if j < len(store):
                     store.set_row(store.get_iter(j), values)
                 else:
                     store.append(values)
             if want and not self.row_height:
                 GLib.idle_add(lambda: (self.closed or self.update_rows(), False)[1])
-            sel = self.tree.get_selection()
-            if self.top <= self.cur < end:
-                path = Gtk.TreePath.new_from_indices([self.cur - self.top])
-                sel.select_path(path)
-                self.tree.set_cursor(path, None, False)
-            else:
-                sel.unselect_all()
+            self.sync_tree_selection(end)
         finally:
             self.filling = False
+
+    def sync_tree_selection(self, end=None):
+        """Show the selection of the visible rows in the tree (the selection itself is self.sel)."""
+        if end is None:
+            end = min(self.count(), self.top + self.rows)
+        filling, self.filling = self.filling, True
+        try:
+            sel = self.tree.get_selection()
+            if self.top <= self.cur < end:
+                self.tree.set_cursor(Gtk.TreePath.new_from_indices([self.cur - self.top]), None, False)
+            sel.unselect_all()
+            for i in range(self.top, min(end, self.top + len(self.store))):
+                if i in self.sel:
+                    sel.select_path(Gtk.TreePath.new_from_indices([i - self.top]))
+        finally:
+            self.filling = filling
 
     def tooltip(self, k, name, folder):
         """Tooltip of result row k: the full path and time, and for a similar version the size of
@@ -2150,13 +2487,20 @@ class Window:
         tv.set_tooltip_row(tooltip, path)
         return True
 
-    def scroll_to(self, k):
-        """Make row k of the view visible and selected."""
+    def scroll_to(self, k, select='one'):
+        """Make row k of the view visible and the focused row. select: 'one' selects it alone,
+        'extend' selects the rows from the anchor to it, 'keep' leaves the selection."""
         n = self.count()
         if n == 0:
             return
         k = max(0, min(n - 1, k))
         self.cur = k
+        if select == 'one':
+            self.sel.set_one(k)
+        elif select == 'extend':
+            if self.sel.anchor < 0 or self.sel.anchor >= n:
+                self.sel.anchor = k
+            self.sel.set_range(self.sel.anchor, k)
         if k < self.top:
             self.top = k
         elif k >= self.top + self.rows:
@@ -2166,6 +2510,7 @@ class Window:
         self.filling = False
         self.fill()
         self.update_preview()
+        self.update_status()
 
     def on_scroll(self, _tv, event):
         ok, dx, dy = event.get_scroll_deltas()
@@ -2180,13 +2525,50 @@ class Window:
         self.adj.set_value(max(0, min(self.adj.get_upper() - self.adj.get_page_size(), self.top + delta)))
         return True
 
-    def on_selection_changed(self, sel):
-        if self.filling:
+    def on_selection_changed(self, _sel):
+        """The tree changed its selection by itself (a click it handled too): show self.sel again."""
+        if self.filling or self.resync_id is not None:
             return
-        model, it = sel.get_selected()
-        if it is not None:
-            self.cur = self.top + model.get_path(it).get_indices()[0]
-            self.update_preview()
+
+        def resync():
+            self.resync_id = None
+            if not self.closed:
+                self.sync_tree_selection()
+            return False
+        self.resync_id = GLib.idle_add(resync)
+
+    def selected_paths(self):
+        """Paths of the selected rows in view order, or of the focused row alone."""
+        if self.result is None:
+            return []
+        if self.sel.count() >= 2:
+            return [self.result.path(self.rk(i)) for i in self.sel.rows()]
+        p = self.current_path()
+        return [p] if p is not None else []
+
+    def target_paths(self):
+        """The paths an action works on: the selected rows, else the focused or first row."""
+        self.sync_search()
+        if self.sel.count() >= 2:
+            return self.selected_paths()
+        return [self.current_path()] if self.target_row() >= 0 else []
+
+    def select_all(self):
+        n = self.count()
+        if not n:
+            return
+        self.sel.select_all(n)
+        self.sel.anchor = max(self.cur, 0)
+        self.fill()
+        self.update_preview()
+        self.update_status()
+
+    def select_none(self):
+        """Keep only the focused row selected."""
+        self.sel.set_one(self.cur)
+        self.fill()
+        self.update_preview()
+        self.update_status()
 
     def current_path(self):
         if self.result is not None and 0 <= self.cur < self.count():
@@ -2208,7 +2590,8 @@ class Window:
             if self.count():
                 page = max(1, self.rows - 1)
                 step = {Gdk.KEY_Down: 1, Gdk.KEY_Page_Down: page, Gdk.KEY_Up: -1, Gdk.KEY_Page_Up: -page}[key]
-                self.scroll_to(max(self.cur, 0) + step if self.cur >= 0 else 0)
+                extend = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+                self.scroll_to(max(self.cur, 0) + step if self.cur >= 0 else 0, 'extend' if extend else 'one')
                 return True
             return False
         if key == Gdk.KEY_question and not self.entry.get_text():
@@ -2219,16 +2602,19 @@ class Window:
                 self.popup_menu(None)
                 return True
         for action in LIST_KEYS:
+            if action in LIST_ONLY_KEYS or typing_key(self.keys.get(action)):
+                continue                    # Ctrl+V pastes text and Delete deletes it in the box
             if self.matches(event, action):
                 if action in COPY_KEYS and self.entry.get_selection_bounds():
-                    return False            # copy the text selected in the box
+                    return False            # copy or cut the text selected in the box
                 self.list_actions()[action]()
                 return True
         return False
 
     def list_actions(self):
         return {'locate': self.open_folder, 'open': self.open_current, 'copy_file': self.copy_file,
-                'copy_path': self.copy_path}
+                'copy_path': self.copy_path, 'cut': self.cut, 'paste': self.paste, 'copy_md': self.copy_md,
+                'trash': self.trash}
 
     def hide_window(self):
         """Hide instead of closing: the index stays in memory and up to date."""
@@ -2241,17 +2627,27 @@ class Window:
         shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
         page = max(1, self.rows - 1)
         moves = {Gdk.KEY_Up: -1, Gdk.KEY_Down: 1, Gdk.KEY_Page_Up: -page, Gdk.KEY_Page_Down: page}
+        how = 'extend' if shift else 'keep' if ctrl else 'one'
         if key in moves:
-            if key == Gdk.KEY_Up and self.cur <= 0:
+            if key == Gdk.KEY_Up and self.cur <= 0 and how == 'one':
                 self.entry.grab_focus()
                 return True
-            self.scroll_to(max(self.cur, 0) + moves[key])
+            self.scroll_to(max(self.cur, 0) + moves[key], how)
             return True
         if key == Gdk.KEY_Home:
-            self.scroll_to(0)
+            self.scroll_to(0, how)
             return True
         if key == Gdk.KEY_End:
-            self.scroll_to(self.count() - 1)
+            self.scroll_to(self.count() - 1, how)
+            return True
+        if ctrl and not shift and key in (Gdk.KEY_a, Gdk.KEY_A):
+            self.select_all()
+            return True
+        if ctrl and key == Gdk.KEY_space and self.cur >= 0:
+            self.sel.toggle(self.cur)
+            self.fill()
+            self.update_preview()
+            self.update_status()
             return True
         actions = self.list_actions()
         for action in LIST_KEYS:
@@ -2279,20 +2675,54 @@ class Window:
         return False
 
     def on_button(self, tv, event):
+        """Clicks change self.sel (Ctrl adds or removes a row, Shift selects from the anchor); the
+        press still goes on to the tree, which starts a drag of the selected rows."""
         hit = tv.get_path_at_pos(int(event.x), int(event.y))
         if hit is None:
             return False
         k = self.top + hit[0].get_indices()[0]
+        self.pending_collapse = None
         if event.button == 3:
+            if k not in self.sel:
+                self.sel.set_one(k)
             self.cur = k
             self.fill()
             self.update_preview()
+            self.update_status()
             self.popup_menu(event)
             return True
         if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1:
             self.cur = k
+            self.sel.set_one(k)
+            self.fill()
             self.open_current()
             return True
+        if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        if event.state & Gdk.ModifierType.CONTROL_MASK:
+            self.sel.toggle(k)
+        elif event.state & Gdk.ModifierType.SHIFT_MASK:
+            if self.sel.anchor < 0:
+                self.sel.anchor = max(self.cur, 0)
+            self.sel.set_range(self.sel.anchor, k)
+        elif self.sel.count() >= 2 and k in self.sel:
+            self.pending_collapse = k       # a drag takes all of them; a plain click only this one
+        else:
+            self.sel.set_one(k)
+        self.cur = k
+        self.fill()
+        self.update_preview()
+        self.update_status()
+        return False
+
+    def on_button_release(self, _tv, event):
+        k, self.pending_collapse = self.pending_collapse, None
+        if k is not None and event.button == 1 and k < self.count():
+            self.sel.set_one(k)
+            self.cur = k
+            self.fill()
+            self.update_preview()
+            self.update_status()
         return False
 
     def popup_menu(self, event):
@@ -2305,8 +2735,17 @@ class Window:
         self.exclude_item.set_sensitive(target is not None)
         self.exclude_item.set_tooltip_text(None if target is not None else t(self.lang, 'exclude_root'))
         self.menu_items['rescan'].set_sensitive(self.index.state != 'scanning')
+        many = self.sel.count() >= 2
+        self.menu_items['select_none'].set_visible(many)
+        self.menu_items['select_all'].set_visible(not self.sel.is_all(self.count()))
+        folder = self.paste_folder()
+        self.menu_items['paste'].set_visible(self.paste_ready and folder is not None)
+        if folder is not None:
+            self.menu_items['paste'].set_label(t(self.lang, 'paste_into', name=core.display(os.path.basename(folder)
+                                                                                         or folder)))
         for key, action in (('open', 'open'), ('locate', 'locate'), ('copy_path', 'copy_path'),
-                            ('copy_file', 'copy_file'), ('rescan', 'rescan')):
+                            ('copy_file', 'copy_file'), ('cut', 'cut'), ('copy_md', 'copy_md'), ('paste', 'paste'),
+                            ('trash', 'trash'), ('rescan', 'rescan')):
             accel = 'Return' if key == 'open' and not self.keys.get('open') else self.keys.get(action)
             keyval, mods = Gtk.accelerator_parse(accel or '')
             child = self.menu_items[key].get_child()
@@ -2327,13 +2766,13 @@ class Window:
             self.menu.popup_at_widget(self.tree, Gdk.Gravity.CENTER, Gdk.Gravity.NORTH_WEST, None)
 
     def on_drag_data_get(self, _tv, _ctx, data, info, _time):
-        path = self.current_path()
-        if path is None:
+        paths = self.selected_paths()
+        if not paths:
             return
         if data.get_target().name() == 'text/uri-list':
-            data.set_uris([file_uri(path)])
+            data.set_uris([file_uri(p) for p in paths])
         else:
-            data.set_text(core.display(path), -1)
+            data.set_text('\n'.join(core.display(p) for p in paths), -1)
 
     # ------------------------------------------------------------ actions
 
@@ -2342,25 +2781,46 @@ class Window:
         Gtk.show_uri_on_window(self.win, uri, Gtk.get_current_event_time())
 
     def open_current(self):
-        if self.target_row() < 0:
+        paths = self.target_paths()
+        if not paths:
             return
-        path = self.current_path()
-        if not os.path.lexists(path):
-            self.show_message(t(self.lang, 'gone'), 'bad')
+        if len(paths) == 1:
+            self.open_paths(paths)
             return
-        try:
-            self.open_uri(file_uri(path))
-        except Exception as e:  # GLib.Error and OSError alike
-            self.show_message(self.open_error(e), 'bad')
+        if len(paths) > OPEN_MANY:
+            n = '{:,}'.format(len(paths))
+            self.confirm(t(self.lang, 'open_many_q', count=n), t(self.lang, 'open_many_detail', count=n),
+                         t(self.lang, 'open_many_btn', count=n), lambda ok: ok and self.open_paths(paths))
+            return
+        self.open_paths(paths)
+
+    def open_paths(self, paths):
+        """Open each item with its default program; one failure is described, several counted."""
+        bad = []
+        for path in paths:
+            if not os.path.lexists(path):
+                bad.append(t(self.lang, 'gone'))
+                continue
+            try:
+                self.open_uri(file_uri(path))
+            except Exception as e:  # GLib.Error and OSError alike
+                bad.append(self.open_error(e))
+        if len(paths) == 1 and bad:
+            self.show_message(bad[0], 'bad')
+        elif bad:
+            self.show_message(t(self.lang, 'open_some_failed', ok=len(paths) - len(bad), bad=len(bad)), 'bad')
 
     def open_folder(self):
-        """Locate: show the item selected in the file manager, else open its folder."""
-        if self.target_row() < 0:
+        """Locate: show the items selected in the file manager, else open the folder of the first."""
+        paths = self.target_paths()
+        if not paths:
             return
-        path = self.current_path()
+        self.locate(paths)
+
+    def locate(self, paths):
         try:
-            if not self.show_in_file_manager(path):
-                self.open_uri(file_uri(os.path.dirname(path)))
+            if not self.show_in_file_manager(paths[0] if len(paths) == 1 else paths):
+                self.open_uri(file_uri(os.path.dirname(paths[0])))
                 self.show_message(t(self.lang, 'located_folder'), 'info')
         except Exception as e:
             self.show_message(self.open_error(e), 'bad')
@@ -2373,24 +2833,34 @@ class Window:
         return t(self.lang, 'open_failed', error=getattr(e, 'message', None) or e)
 
     def show_in_file_manager(self, path):
-        """Ask the file manager to show the item selected (org.freedesktop.FileManager1)."""
+        """Ask the file manager to show the item (or the list of items) selected
+        (org.freedesktop.FileManager1)."""
+        paths = path if isinstance(path, (list, tuple)) else [path]
         try:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             bus.call_sync('org.freedesktop.FileManager1', '/org/freedesktop/FileManager1',
                           'org.freedesktop.FileManager1', 'ShowItems',
-                          GLib.Variant('(ass)', ([file_uri(path)], '')), None, Gio.DBusCallFlags.NONE, 3000, None)
+                          GLib.Variant('(ass)', ([file_uri(p) for p in paths], '')), None, Gio.DBusCallFlags.NONE,
+                          3000, None)
             return True
         except Exception as e:
             log.info('FileManager1 unavailable: %s', e)
             return False
 
     def copy_file(self):
-        """Put the selected file (or folder) itself on the clipboard: file managers paste the
-        item, other programs get its path."""
-        if self.target_row() < 0:
+        """Put the selected files (or folders) themselves on the clipboard: file managers paste the
+        items, other programs get their paths."""
+        self.put_files('copy')
+
+    def cut(self):
+        """Like copying the files, marked as cut: pasting moves them (here or in a file manager)."""
+        self.put_files('cut')
+
+    def put_files(self, mode):
+        paths = self.target_paths()
+        if not paths:
             return
-        path = self.current_path()
-        if not os.path.lexists(path):
+        if not all(os.path.lexists(p) for p in paths):
             self.show_message(t(self.lang, 'copy_gone'), 'bad')
             return
         try:
@@ -2400,47 +2870,460 @@ class Window:
                 for i, atom in enumerate(self.clip_targets):
                     Gtk.selection_add_target(self.win, Gdk.SELECTION_CLIPBOARD, atom, i)
                 self.win.connect('selection-get', self.on_selection_get)
-            self.clip_path = path
             if not Gtk.selection_owner_set(self.win, Gdk.SELECTION_CLIPBOARD, Gtk.get_current_event_time()):
                 raise RuntimeError('clipboard refused')
+            self.clip_paths, self.clip_mode = list(paths), mode
             cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
             cb.set_can_store([Gtk.TargetEntry.new(n, 0, i) for i, n in enumerate(COPY_FILE_TARGETS)])
-            self.show_message(t(self.lang, 'copied_file', path=core.display(path)), 'ok')
         except Exception as e:
             log.warning('copy file failed: %s', e)
             self.show_message(t(self.lang, 'copy_failed'), 'bad')
+            return
+        self.set_cut(paths if mode == 'cut' else ())
+        self.paste_ready = True
+        if mode == 'cut':
+            self.update_status()
+        elif len(paths) == 1:
+            self.show_message(t(self.lang, 'copied_file', path=core.display(paths[0])), 'ok')
+        else:
+            self.show_message(t(self.lang, 'copied_files', count='{:,}'.format(len(paths))), 'ok')
+
+    def set_cut(self, paths):
+        """The items shown as cut (dimmed rows, a note in the status bar)."""
+        cut = set(paths)
+        if cut != self.cut_paths:
+            self.cut_paths = cut
+            self.fill()
+            self.update_preview()
+        self.update_status()
+
+    def on_clipboard_lost(self, _widget, event):
+        """Another program took the clipboard: what was cut here is no longer waiting to be pasted."""
+        if event.selection == Gdk.SELECTION_CLIPBOARD:
+            self.clip_paths = []
+            self.set_cut(())
+        return False
 
     def on_selection_get(self, _widget, data, _info, _time):
-        path = getattr(self, 'clip_path', None)
-        if path is None:
+        paths = self.clip_paths
+        if not paths:
             return
-        uri = file_uri(path)
         name = data.get_target().name()
-        if name == 'x-special/gnome-copied-files':
-            data.set(data.get_target(), 8, ('copy\n' + uri).encode('ascii'))
-        elif name == 'text/uri-list':
-            data.set(data.get_target(), 8, (uri + '\r\n').encode('ascii'))
+        if name == ops.COPIED_FILES:
+            data.set(data.get_target(), 8, ops.copied_files_data(self.clip_mode, paths))
+        elif name == ops.URI_LIST:
+            data.set(data.get_target(), 8, ops.uri_list_data(paths))
         else:
-            data.set_text(core.display(path), -1)
+            data.set_text('\n'.join(core.display(p) for p in paths), -1)
 
     def copy_path(self):
-        if self.target_row() < 0:
+        paths = self.target_paths()
+        if not paths:
             return
-        path = self.current_path()
         try:
             cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-            cb.set_text(core.display(path), -1)
+            cb.set_text('\n'.join(core.display(p) for p in paths), -1)
             cb.store()
-            self.show_message(t(self.lang, 'copied', path=core.display(path)), 'ok')
+            if len(paths) == 1:
+                self.show_message(t(self.lang, 'copied', path=core.display(paths[0])), 'ok')
+            else:
+                self.show_message(t(self.lang, 'copied_paths', count='{:,}'.format(len(paths))), 'ok')
         except Exception as e:
             log.warning('copy failed: %s', e)
             self.show_message(t(self.lang, 'copy_failed'), 'bad')
 
+    # ------------------------------------------------------------ paste
+
+    def check_paste_ready(self):
+        """Find out (without waiting) whether the clipboard offers files; the menu offers Paste then."""
+        if self.closed:
+            return
+
+        def got(*args):
+            atoms = next((a for a in args[1:] if isinstance(a, (list, tuple))), None) or []
+            names = {a.name() for a in atoms if a is not None}
+            self.paste_ready = bool(names & {ops.COPIED_FILES, ops.URI_LIST})
+        try:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_targets(got)
+        except Exception as e:      # no clipboard (a display without one): Paste says so when used
+            log.debug('clipboard targets unavailable: %s', e)
+
+    def clipboard_files(self):
+        """(mode, paths) of the files on the clipboard; (None, []) when it holds none."""
+        if self.clip_paths and Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).get_owner() is self.win:
+            return self.clip_mode, list(self.clip_paths)
+        cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        sd = cb.wait_for_contents(Gdk.Atom.intern(ops.COPIED_FILES, False))
+        if sd is not None and sd.get_data():
+            mode, paths = ops.parse_copied_files(sd.get_data())
+            if paths:
+                return mode, paths
+        sd = cb.wait_for_contents(Gdk.Atom.intern(ops.URI_LIST, False))
+        if sd is not None and sd.get_data():
+            paths = ops.parse_uri_list(sd.get_data())
+            if paths:
+                return 'copy', paths
+        return None, []
+
+    def paste_folder(self):
+        """The folder Paste puts items into: the focused row if it is a folder, else its folder."""
+        path = self.current_path()
+        if path is None:
+            return None
+        return path if ops.is_dir(path) else os.path.dirname(path)
+
+    def paste(self):
+        """Move the cut items (or copy the copied ones) into the folder of the focused row."""
+        if self.busy():
+            return
+        self.sync_search()
+        if self.target_row() < 0:
+            self.show_message(t(self.lang, 'paste_no_target'), 'bad')
+            return
+        mode, paths = self.clipboard_files()
+        if not paths:
+            self.show_message(t(self.lang, 'paste_none'), 'bad')
+            return
+        folder = self.paste_folder()
+        plan = ops.plan_paste(paths, folder, mode)
+        shown = core.display(os.path.basename(folder) or folder)
+        if plan['refused']:
+            self.show_message(t(self.lang, 'paste_inside'), 'bad')
+            return
+        if not plan['items'] and not plan['clash']:
+            if plan['same']:
+                self.show_message(t(self.lang, 'paste_same', folder=shown), 'info')
+            else:
+                self.show_message(t(self.lang, 'paste_gone'), 'bad')
+            return
+        if plan['clash']:
+            names = self.name_list(plan['clash'])
+            self.choose(t(self.lang, 'paste_clash_q', folder=shown, count='{:,}'.format(len(plan['clash']))), names,
+                        [(t(self.lang, 'skip_these'), 'skip'), (t(self.lang, 'keep_both'), 'number')],
+                        lambda how: how and self.run_paste(paths, folder, mode, how))
+            return
+        self.run_paste(paths, folder, mode, 'number')
+
+    def run_paste(self, paths, folder, mode, clash):
+        lang = self.lang
+        shown = core.display(os.path.basename(folder) or folder)
+
+        def work(cancel, progress):
+            res = ops.paste(paths, folder, mode, clash, cancel.is_set,
+                            lambda i, n, _p: progress(t(lang, 'pasting_' + mode, i=i + 1, n=n)))
+            self.index_changed(ops.touched_folders(res['done']) + ([folder] if res['done'] else []))
+            return res
+
+        def done(res):
+            if mode == 'cut' and res['done']:
+                moved = {src for src, _ in res['done']}
+                if Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).get_owner() is self.win and moved >= set(self.clip_paths):
+                    Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).clear()
+                    self.clip_paths = []
+                self.set_cut(self.cut_paths - moved)
+            n = '{:,}'.format(len(res['done']))
+            if res['cancelled']:
+                text = t(lang, 'paste_cancelled', count=n)
+            else:
+                text = t(lang, 'moved' if mode == 'cut' else 'copied_into', count=n, folder=shown)
+            failed = res['failed']
+            skipped = res['skipped']
+            if failed or skipped:
+                text += t(lang, 'paste_more', skipped=len(skipped), bad=len(failed))
+            lines = ['%s: %s' % (core.display(p), t(lang, 'reason_' + r) if r in ('inside', 'gone') else r)
+                     for p, r in failed]
+            lines += ['%s: %s' % (core.display(p), t(lang, 'reason_same' if os.path.dirname(p) == folder
+                                                         else 'reason_skipped')) for p in skipped]
+            action = None
+            if lines:
+                title = t(lang, 'paste_fail_title', count=len(lines))
+                action = (t(lang, 'view'), lambda: self.show_details(title, '\n'.join(lines)))
+            elif res['done']:
+                dsts = [d for _, d in res['done']]
+                action = (t(lang, 'open_folder'), lambda: self.locate(dsts))
+            self.show_message(text, 'warn' if failed else 'ok', seconds=10, action=action)
+            self.run_search(keep=True)
+        self.start_job(work, done)
+
+    # ------------------------------------------------------------ trash
+
+    def trash(self):
+        """Move the selected items to the Trash; several items or a folder are confirmed first."""
+        if self.busy():
+            return
+        paths = self.target_paths()
+        if not paths:
+            return
+        dirs = [p for p in paths if ops.is_dir(p)]
+        if len(paths) == 1 and not dirs:
+            self.run_trash(paths)
+            return
+        lang = self.lang
+        if len(paths) == 1:
+            text = t(lang, 'trash_q_one', name=core.display(os.path.basename(paths[0])))
+            detail = t(lang, 'trash_dir_one')
+        else:
+            text = t(lang, 'trash_q', count='{:,}'.format(len(paths)))
+            detail = self.name_list(paths)
+            if dirs:
+                detail += '\n\n' + t(lang, 'trash_dirs', count='{:,}'.format(len(dirs)))
+        detail += '\n\n' + t(lang, 'trash_restore')
+        self.confirm(text, detail, t(lang, 'trash_btn'), lambda ok: ok and self.run_trash(paths))
+
+    def name_list(self, paths):
+        """The first NAMES_SHOWN names, one a line, and how many more."""
+        names = [core.display(os.path.basename(p)) for p in paths[:NAMES_SHOWN]]
+        if len(paths) > NAMES_SHOWN:
+            names.append(t(self.lang, 'trash_more', count='{:,}'.format(len(paths))))
+        return '\n'.join(names)
+
+    def trash_file(self, path):
+        """Move one item to the Trash; raises GLib.Error. Tests replace this."""
+        Gio.File.new_for_path(path).trash(None)
+
+    def run_trash(self, paths):
+        lang = self.lang
+
+        def work(cancel, progress):
+            ok, bad = [], []
+            for i, p in enumerate(paths):
+                if cancel.is_set():
+                    break
+                if len(paths) > 1:
+                    progress(t(lang, 'trashing', i=i + 1, n=len(paths)))
+                try:
+                    self.trash_file(p)
+                    ok.append(p)
+                except Exception as e:      # GLib.Error: no Trash on this file system, no permission, ...
+                    log.info('trash %s failed: %s', p, e)
+                    bad.append((p, getattr(e, 'message', None) or str(e)))
+            self.index_changed(ops.touched_folders([(p, None) for p in ok]))
+            return ok, bad
+
+        def done(res):
+            ok, bad = res
+            self.set_cut(self.cut_paths - set(ok))
+            if len(paths) == 1 and bad:
+                self.show_message(t(lang, 'trash_failed', error=bad[0][1]), 'bad', seconds=10)
+            elif len(paths) == 1:
+                self.show_message(t(lang, 'trashed', name=core.display(os.path.basename(ok[0]))), 'ok')
+            elif bad:
+                lines = '\n'.join('%s: %s' % (core.display(p), why) for p, why in bad)
+                title = t(lang, 'trash_fail_title', count=len(bad))
+                self.show_message(t(lang, 'trash_partial', ok=len(ok), bad=len(bad)), 'bad', seconds=10,
+                                  action=(t(lang, 'view'), lambda: self.show_details(title, lines)))
+            else:
+                self.show_message(t(lang, 'trashed_n', count='{:,}'.format(len(ok))), 'ok')
+            self.run_search(keep=True)
+        self.start_job(work, done)
+
+    def index_changed(self, folders):
+        """From a worker: these folders' listings changed; update the index now rather than at the
+        next file change event (which may never come for folders that are not watched)."""
+        try:
+            self.index.apply_changes(folders)
+        except Exception as e:      # the index catches up at the next scan
+            log.warning('index update after a file operation failed: %s', e)
+
+    # ------------------------------------------------------------ Markdown
+
+    def copy_md(self):
+        self.start_md(None)
+
+    def save_md(self):
+        if self.busy():
+            return
+        paths = self.target_paths()
+        if not paths:
+            return
+        if len(paths) == 1:
+            name = os.path.splitext(core.display(os.path.basename(paths[0])))[0] + '.md'
+        else:
+            name = '%s %s.md' % (t(self.lang, 'md_default_name'), time.strftime('%Y-%m-%d %H%M'))
+        self.pick_save(name, lambda target: target and self.start_md(target, paths))
+
+    def start_md(self, target, paths=None):
+        """Convert the selected files to Markdown: onto the clipboard (target None) or into a file."""
+        if self.busy():
+            return
+        paths = paths if paths is not None else self.target_paths()
+        if not paths:
+            return
+        files = [p for p in paths if not ops.is_dir(p)]
+        if len(files) > md.MANY_FILES:
+            n = '{:,}'.format(len(files))
+            self.confirm(t(self.lang, 'md_many_q', count=n), t(self.lang, 'md_many_detail'),
+                         t(self.lang, 'md_many_btn'), lambda ok: ok and self.run_md(paths, target))
+            return
+        self.run_md(paths, target)
+
+    def run_md(self, paths, target):
+        lang = self.lang
+
+        def work(cancel, progress):
+            res = md.to_markdown(paths, lang, cancel.is_set,
+                                 lambda i, n, p: progress(t(lang, 'md_progress', i=i + 1, n=n,
+                                                            name=core.display(os.path.basename(p)))),
+                                 None if target else md.CLIPBOARD_LIMIT)
+            res['error'] = None
+            if target and res['done'] and not res['cancelled']:
+                try:
+                    with open(target, 'w', encoding='utf-8') as f:
+                        f.write(res['text'])
+                except OSError as e:
+                    res['error'] = e.strerror or str(e)
+            return res
+
+        def done(res):
+            lines = ['%s: %s' % (core.display(p), t(lang, 'skip_' + why, detail=detail))
+                     for p, why, detail in res['skipped']]
+            lines += ['%s: %s' % (core.display(p), t(lang, 'md_left_reason')) for p in res['left']]
+            title = t(lang, 'md_fail_title', count=len(lines))
+            view = (t(lang, 'view'), lambda: self.show_details(title, '\n'.join(lines))) if lines else None
+            if res['cancelled']:
+                self.show_message(t(lang, 'md_cancelled'), 'info')
+                return
+            if not res['done']:
+                self.show_message(t(lang, 'md_none_save' if target else 'md_none'), 'bad', seconds=10, action=view)
+                return
+            if res['error']:
+                self.show_message(t(lang, 'md_save_failed', error=res['error']), 'bad', seconds=10)
+                return
+            if target:
+                text = t(lang, 'md_saved', count=len(res['done']), path=core.display(target))
+            else:
+                try:
+                    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                    cb.set_text(res['text'], -1)
+                    cb.store()
+                except Exception as e:
+                    log.warning('copy failed: %s', e)
+                    self.show_message(t(lang, 'copy_failed'), 'bad')
+                    return
+                self.clip_paths = []
+                self.set_cut(())
+                text = t(lang, 'md_copied', count=len(res['done']))
+            if res['skipped']:
+                text += t(lang, 'md_skipped', count=len(res['skipped']))
+            if res['left']:
+                text += t(lang, 'md_left', mb=md.CLIPBOARD_LIMIT // (1024 * 1024), count=len(res['left']))
+            self.show_message(text, 'warn' if lines else 'ok', seconds=10 if lines else 4, action=view)
+        self.start_job(work, done)
+
+    # ------------------------------------------------------------ background file operations
+
+    def busy(self):
+        """True (and says so) while a file operation runs: one at a time."""
+        if self.job is not None and self.job[0].is_alive():
+            self.show_message(t(self.lang, 'job_busy'), 'warn', action=(t(self.lang, 'cancel'), self.job[1].set))
+            return True
+        return False
+
+    def start_job(self, work, done):
+        """Run work(cancel, progress) in a thread, then done(result) in the main loop. progress(text)
+        shows the stage in the status bar with a Cancel button."""
+        cancel = threading.Event()
+        state = {'shown': False}
+
+        def progress(text):
+            GLib.idle_add(show, text)
+
+        def show(text):
+            if not self.closed and self.job is not None and self.job[1] is cancel and not cancel.is_set():
+                state['shown'] = True
+                self.pinned = (text, 'info')        # kept over the searches that file changes cause
+                self.show_message(text, 'info', seconds=None, action=(t(self.lang, 'cancel'), cancel.set))
+            return False
+
+        def finish(res):
+            self.job = None
+            if self.closed:
+                return False
+            if state['shown']:
+                self.pinned = self.message = self.msg_action = None
+            done(res)
+            return False
+
+        def run():
+            try:
+                res = work(cancel, progress)
+            except Exception:       # a bug: say nothing was done rather than stay busy
+                log.exception('file operation failed')
+                GLib.idle_add(lambda: (setattr(self, 'job', None), False)[1])
+                return
+            GLib.idle_add(finish, res)
+
+        th = threading.Thread(target=run, name='file-op', daemon=True)
+        self.job = (th, cancel)
+        th.start()
+
+    # ------------------------------------------------------------ dialogs
+
+    def choose(self, text, detail, options, callback):
+        """Ask with a modal dialog offering options [(label, value)] and Cancel; callback(value), or
+        callback(None) when cancelled. Tests replace this."""
+        d = Gtk.MessageDialog(transient_for=self.win, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.NONE, text=text)
+        d.format_secondary_text(detail)
+        d.add_button(t(self.lang, 'cancel'), Gtk.ResponseType.CANCEL)
+        for i, (label, _value) in enumerate(options):
+            d.add_button(label, i + 1)
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+
+        def answer(dialog, response):
+            dialog.destroy()
+            callback(options[response - 1][1] if 1 <= response <= len(options) else None)
+        d.connect('response', answer)
+        d.show_all()
+
+    def show_details(self, title, text):
+        """A list of items and reasons, scrolling when long. Tests replace this."""
+        d = Gtk.MessageDialog(transient_for=self.win, modal=True, message_type=Gtk.MessageType.INFO,
+                              buttons=Gtk.ButtonsType.NONE, text=title)
+        lab = Gtk.Label(label=text, xalign=0, yalign=0)
+        lab.set_line_wrap(True)
+        lab.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        lab.set_selectable(True)
+        lab.set_max_width_chars(80)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_propagate_natural_height(True)
+        sw.set_max_content_height(CONFIRM_HEIGHT)
+        sw.add(lab)
+        d.get_message_area().pack_start(sw, True, True, 0)
+        d.add_button(t(self.lang, 'ok'), Gtk.ResponseType.OK)
+        d.connect('response', lambda dialog, _r: dialog.destroy())
+        d.show_all()
+
+    def pick_save(self, name, callback):
+        """Ask where to save a Markdown file; callback(path) or callback(None). Tests replace this."""
+        d = Gtk.FileChooserDialog(title=t(self.lang, 'md_save_title'), transient_for=self.win,
+                                  action=Gtk.FileChooserAction.SAVE)
+        d.add_button(t(self.lang, 'cancel'), Gtk.ResponseType.CANCEL)
+        d.add_button(t(self.lang, 'save'), Gtk.ResponseType.ACCEPT)
+        d.set_default_response(Gtk.ResponseType.ACCEPT)
+        d.set_do_overwrite_confirmation(True)
+        d.set_current_folder(os.path.expanduser('~'))
+        d.set_current_name(name)
+        f = Gtk.FileFilter()
+        f.set_name(t(self.lang, 'md_filter'))
+        f.add_pattern('*.md')
+        d.add_filter(f)
+
+        def answer(dialog, response):
+            path = dialog.get_filename() if response == Gtk.ResponseType.ACCEPT else None
+            dialog.destroy()
+            callback(path)
+        d.connect('response', answer)
+        d.show()
+
     # ------------------------------------------------------------ status
 
-    def show_message(self, text, kind, seconds=4):
-        """Show text instead of the result count; seconds=None keeps it until the next message."""
+    def show_message(self, text, kind, seconds=4, action=None):
+        """Show text instead of the result count; seconds=None keeps it until the next message.
+        action: (button label, callback) for a button beside the text while it shows."""
         self.message = (text, kind)
+        self.msg_action = (text,) + tuple(action) if action else None
         self.update_status()
         if seconds is not None:
             GLib.timeout_add_seconds(seconds, self._clear_message, text)
@@ -2451,6 +3334,30 @@ class Window:
             self.update_status()
         return False
 
+    def on_status_button(self, _button):
+        a = self.msg_action
+        if a is not None and self.message is not None and self.message[0] == a[0]:
+            a[2]()
+
+    def update_status_button(self):
+        a = self.msg_action
+        show = a is not None and self.message is not None and self.message[0] == a[0]
+        if show:
+            self.status_btn.set_label(a[1])
+        self.status_btn.set_visible(show)
+
+    def set_status_text(self, text):
+        """The text at the left of the status bar; the tooltip has all of it when it is cut short."""
+        self.status.set_text(text)
+        self.status.set_tooltip_text(text or None)
+
+    def cut_note(self):
+        if not self.cut_paths:
+            return ''
+        n = '{:,}'.format(len(self.cut_paths))
+        key = self.key_label('paste')
+        return t(self.lang, 'cut_note', count=n, key=key) if key else t(self.lang, 'cut_note_menu', count=n)
+
     def update_status(self):
         """The one count of results (or a message for a few seconds) at the left of the status bar."""
         if getattr(self, 'expanded', None) is not None:
@@ -2458,23 +3365,29 @@ class Window:
         ctx = self.status.get_style_context()
         for c in ('error', 'warning'):
             ctx.remove_class(c)
+        self.update_status_button()
         if self.message is not None:
             text, kind = self.message
-            self.status.set_text(text)
+            self.set_status_text(text)
             if kind in ('bad', 'warn'):
                 ctx.add_class('error' if kind == 'bad' else 'warning')
             return
         st = self.index.state
+        note = self.cut_note()
         if self.result is None or (st == 'empty'):
-            self.status.set_text(t(self.lang, 'empty_loading') if st in ('empty', 'loading') else t(self.lang, 'ready'))
+            self.set_status_text(t(self.lang, 'empty_loading') if st in ('empty', 'loading') else t(self.lang, 'ready'))
             return
         if not self.query:
-            self.status.set_text(t(self.lang, 'ready'))
+            self.set_status_text(' · '.join(x for x in (t(self.lang, 'ready'), note) if x))
             return
         text = t(self.lang, 'results_ms', count='{:,}'.format(self.count()), ms=self.result.ms)
+        if self.sel.count() >= 2:
+            text += ' · ' + t(self.lang, 'selected', count='{:,}'.format(self.sel.count()))
         if self.versions is not None and self.versions.skipped:
             text += ' · ' + t(self.lang, 'ver_skipped')
-        self.status.set_text(text)
+        if note:
+            text += ' · ' + note
+        self.set_status_text(text)
 
     def set_state(self, text):
         self.state.set_text(text)
@@ -2532,8 +3445,15 @@ class Window:
             return
         lang = self.lang
         has = self.result is not None and 0 <= self.cur < self.count()
+        many = has and self.sel.count() >= 2
         self.pv_index.set_visible(not has)
-        self.pv_item.set_visible(has)
+        self.pv_item.set_visible(has and not many)
+        self.pv_multi.set_visible(many)
+        if many:
+            self.update_preview_multi()
+            return
+        if has:
+            self.pv_buttons['paste'].set_sensitive(self.paste_ready)
         if not has:
             st = self.index.status()
             vals = self.pv_index_values
@@ -2570,8 +3490,31 @@ class Window:
                                          for a, fallback, label in (('open', 'Enter', 'open'),
                                                                     ('locate', '', 'open_folder'),
                                                                     ('copy_path', '', 'copy_path'),
-                                                                    ('copy_file', '', 'copy_file'))
+                                                                    ('copy_file', '', 'copy_file'),
+                                                                    ('cut', '', 'cut'),
+                                                                    ('copy_md', '', 'copy_md'),
+                                                                    ('trash', '', 'trash'))
                                          if self.keys.get(a) or fallback))
+
+    def update_preview_multi(self):
+        lang = self.lang
+        n = self.sel.count()
+        self.pv_multi_title.set_text(t(lang, 'selected', count='{:,}'.format(n)))
+        if n > SUM_LIMIT:
+            self.pv_multi_text.set_text('')
+            return
+        files = dirs = total = 0
+        for i in self.sel.rows():
+            size = self.result.row(self.rk(i))[2]
+            if size < 0:
+                dirs += 1
+            else:
+                files += 1
+                total += size
+        text = t(lang, 'pv_multi_detail', files='{:,}'.format(files), dirs='{:,}'.format(dirs))
+        if files:
+            text += '\n' + t(lang, 'pv_multi_size', size=core.human_size(total))
+        self.pv_multi_text.set_text(text)
 
     def accel_label(self, accel):
         if not accel:
@@ -2660,8 +3603,16 @@ class Window:
                                                   ('Enter', t(lang, 'open')), (self.key_label('locate'), t(lang, 'open_folder')),
                                                   (self.key_label('copy_file'), t(lang, 'copy_file')),
                                                   (self.key_label('copy_path'), t(lang, 'copy_path')),
+                                                  (self.key_label('cut'), t(lang, 'cut')),
+                                                  (self.key_label('copy_md'), t(lang, 'copy_md')),
+                                                  ('Shift+↓ ↑', t(lang, 'keys_extend')),
                                                   ('Esc', t(lang, 'keys_esc')))),
                   (t(lang, 'keys_group_list'), (('Home End', t(lang, 'keys_first_last')),
+                                                ('Ctrl+A', t(lang, 'select_all')),
+                                                ('Ctrl+Space', t(lang, 'keys_toggle_sel')),
+                                                (t(lang, 'keys_click'), t(lang, 'keys_click_what')),
+                                                (self.key_label('paste'), t(lang, 'paste')),
+                                                (self.key_label('trash'), t(lang, 'trash')),
                                                 ('Shift+F10', t(lang, 'keys_menu')), ('Esc', t(lang, 'keys_back')))),
                   (t(lang, 'keys_group_global'), ((self.key_label('rescan'), t(lang, 'rescan')),
                                                   (self.key_label('settings'), t(lang, 'settings')),

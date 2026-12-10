@@ -6,6 +6,7 @@
   3. VERSION holds a version, and CHANGELOG.md has a section for it
   4. the page loads nothing from the network: no http(s) URL in a src or href attribute
   5. tool_upgrade.py is the copy named in TOOL_UPGRADE_VERSION (version and SHA-256; see check_tool_upgrade.py)
+  6. doc2kb_core.py is the copy named in DOC2KB_CORE_VERSION (SHA-256; see check_doc2kb_copy.py)
 
 stdout: one line per problem and a result line. Exit code 1 when any check fails.
 Usage: python3 scripts/check_repo.py [--log-level LEVEL]
@@ -20,8 +21,10 @@ import sys
 log = logging.getLogger("check_repo")
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s.%(funcName)s:%(lineno)d - %(message)s"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TOOL_SCRIPTS = ["find_fast.py", "find_fast_core.py", "find_fast_gtk.py", "find_fast_web.py", "tool_upgrade.py"]
-LOCAL_MODULES = {"find_fast", "find_fast_core", "find_fast_gtk", "find_fast_web", "tool_upgrade"}
+TOOL_SCRIPTS = ["find_fast.py", "find_fast_core.py", "find_fast_gtk.py", "find_fast_web.py", "find_fast_md.py",
+                "find_fast_ops.py", "tool_upgrade.py", "doc2kb_core.py"]
+LOCAL_MODULES = {"find_fast", "find_fast_core", "find_fast_gtk", "find_fast_web", "find_fast_md", "find_fast_ops",
+                 "tool_upgrade", "doc2kb_core"}
 SYSTEM_MODULES = {"gi"}
 PAGE = "find_fast.html"
 
@@ -87,6 +90,8 @@ def main():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import check_tool_upgrade
     problems += check_tool_upgrade.offline_problems(ROOT)
+    import check_doc2kb_copy
+    problems += check_doc2kb_copy.offline_problems(ROOT)
     for line in problems:
         print(line)
     print("result: " + (f"{len(problems)} problems" if problems else "ok"))
