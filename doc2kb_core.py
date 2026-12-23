@@ -40,6 +40,7 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -52,6 +53,43 @@ from xml.etree import ElementTree as ET
 
 
 log = logging.getLogger('doc2kb')
+
+
+def use_bundled_tools(folder=None):
+    """Put the poppler commands that come with the Windows package (win-poppler next to this file)
+    first on PATH, for this process and the ones it starts. Does nothing without that folder."""
+    top = os.path.join(folder or os.path.dirname(os.path.abspath(__file__)), 'win-poppler')
+    bindir = os.path.join(top, 'Library', 'bin')
+    parts = os.environ.get('PATH', '').split(os.pathsep)
+    if os.path.isdir(bindir) and bindir not in parts:
+        os.environ['PATH'] = os.pathsep.join([bindir] + parts)
+
+
+use_bundled_tools()
+
+
+def setup_log(level):
+    """Log to stderr at level; with DOC2KB_LOG_FILE (set by the browser interface) also append
+    everything from DEBUG up to that file."""
+    root = logging.getLogger()
+    fmt = logging.Formatter(LOG_FORMAT)
+    screen = logging.StreamHandler(sys.stderr)
+    screen.setLevel(level)
+    screen.setFormatter(fmt)
+    root.addHandler(screen)
+    path = os.environ.get('DOC2KB_LOG_FILE')
+    if not path:
+        root.setLevel(level)
+        return
+    root.setLevel(logging.DEBUG)
+    try:
+        fh = logging.FileHandler(path, encoding='utf-8', errors='replace') if sys.version_info >= (3, 9) \
+            else logging.FileHandler(path, encoding='utf-8')
+    except OSError as e:
+        log.warning('no log file: %s', e)
+        return
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
 LOG_FORMAT = '%(asctime)s [%(levelname)s] %(name)s.%(funcName)s:%(lineno)d - %(message)s'
 
 # ---------------------------------------------------------------- labels
@@ -2571,10 +2609,13 @@ def parse_pdf(path, outdir, report, imgdir=None, img_ref='images',
     if save_images:
         os.makedirs(imgdir, exist_ok=True)
 
-    txt = subprocess.run(
+    got = subprocess.run(
         ['pdftotext', '-layout', path, '-'],
         capture_output=True
-    ).stdout.decode('utf-8', 'replace')
+    )
+    txt = got.stdout.decode('utf-8', 'replace')
+    log.debug('pdftotext %s: exit %d, %d characters, %s', fs_text(path), got.returncode, len(txt),
+              got.stderr.decode('utf-8', 'replace').strip()[:2000])
 
     if len(txt.strip()) < 50:
         report.warn(T('pdf_no_text'))
@@ -4130,6 +4171,30 @@ def _att_convert_zip(ctx, name, raw):
     return 'zip', name, md, 0
 
 
+PDF_ATT_MAX = 1000      # files saved from one PDF
+
+
+def pdf_att_names(path):
+    """[(number, name)] of the files attached to a PDF, from pdfdetach -list. The names are chosen by the
+    PDF's author: they are for display only, without folders and control characters."""
+    got = subprocess.run(['pdfdetach', '-list', '-enc', 'UTF-8', path], capture_output=True)
+    text = got.stdout.decode('utf-8', 'replace')
+    m = re.match(r'\s*(\d+) embedded file', text)
+    total = int(m.group(1)) if m else 0
+    names = {}
+    for m in re.finditer(r'^\s*(\d+):[ \t]*(.*)$', text, re.M):
+        names.setdefault(int(m.group(1)), m.group(2))
+    log.debug('pdfdetach -list %s: exit %d, %d files', fs_text(path), got.returncode, total)
+    if got.returncode or not m:
+        log.warning('attachments of %s not listed: exit %d, %s', fs_text(path), got.returncode,
+                    got.stderr.decode('utf-8', 'replace').strip()[:500])
+    out = []
+    for i in range(1, total + 1):
+        name = re.sub(r'[\x00-\x1f\x7f]', '', re.split(r'[/\\]', names.get(i, '').strip())[-1]).strip()
+        out.append((i, name if name.strip('.') else 'attachment-%d' % i))
+    return out
+
+
 def att_pdf(ctx, path, al):
     """Files attached to a PDF, through pdfdetach; returns the converted blocks."""
     try:
@@ -4140,13 +4205,7 @@ def att_pdf(ctx, path, al):
     if not has:
         return ''
     if not ctx.enabled:
-        names = []
-        if have('pdfdetach'):
-            out = subprocess.run(['pdfdetach', '-list', path], capture_output=True)
-            for ln in out.stdout.decode('utf-8', 'replace').splitlines():
-                m = re.match(r'\s*\d+:\s*(.+)$', ln)
-                if m:
-                    names.append(m.group(1).strip())
+        names = [n for _, n in pdf_att_names(path)] if have('pdfdetach') else []
         for n in names or [T('att_pdf_files')]:
             al.expand(n)
         return ''
@@ -4156,11 +4215,17 @@ def att_pdf(ctx, path, al):
         return T('emb_gap', T('att_pdf_files'), T('att_no_pdfdetach_short'))
     tmp = tempfile.mkdtemp(prefix='doc2kb-pdfatt-')
     try:
-        subprocess.run(['pdfdetach', '-saveall', '-o', tmp, path], capture_output=True)
         blocks = []
-        for fn in sorted(os.listdir(tmp)):
-            fp = os.path.join(tmp, fn)
+        files = pdf_att_names(path)
+        # One by one, by number, into a path of our own: -saveall and -savefile write to the name the PDF
+        # gives, which can lead outside the folder (their check does not hold in every poppler version)
+        for i, fn in sorted(files[:PDF_ATT_MAX], key=lambda x: (x[1], x[0])):
+            fp = os.path.join(tmp, 'att-%d' % i)
+            got = subprocess.run(['pdfdetach', '-save', str(i), '-o', fp, path], capture_output=True)
             if not os.path.isfile(fp):
+                log.warning('attachment %d of %s not saved: exit %d, %s', i, fs_text(path), got.returncode,
+                            got.stderr.decode('utf-8', 'replace').strip()[:500])
+                blocks.append(al.expand(fn))
                 continue
             size = os.path.getsize(fp)
             if size > ATT_MAX_BYTES:
@@ -4168,6 +4233,9 @@ def att_pdf(ctx, path, al):
                 continue
             with open(fp, 'rb') as f:
                 blocks.append(al.expand(fn, f.read()))
+            os.unlink(fp)
+        for _, fn in files[PDF_ATT_MAX:]:
+            blocks.append(al.expand(fn))
         return ''.join(blocks)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -4357,6 +4425,7 @@ def process_one(src, md_dir, report, args, img_root=None, rel_dir='',
     att_subdir (the folder below attachments/ for long attachments; run_batch and run_files set
     it to the merged output name).
     Long attachments go to md_dir/attachments/ (stat['att_files'] names them)."""
+    log.debug('process %s', fs_text(src))
     ext = os.path.splitext(src)[1].lower()
     base = md_basename or safe_name(os.path.splitext(os.path.basename(src))[0])
     save_imgs = not getattr(args, 'no_images', False)
@@ -5555,10 +5624,16 @@ def main(argv=None):
         except (AttributeError, ValueError):
             pass  # a stream that cannot be reconfigured keeps its encoding
 
+    if hasattr(signal, 'SIGBREAK'):
+        # Windows: a cancel arrives as CTRL_BREAK; taken as an interrupt, the temporary folders are removed
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+
     ap = build_parser()
     args = ap.parse_args(argv)
-    logging.basicConfig(level=args.log_level, format=LOG_FORMAT, stream=sys.stderr)
+    setup_log(args.log_level)
     set_lang(args.lang)
+    log.debug('Python %s, pdftotext %s, arguments %s', sys.version.split()[0], shutil.which('pdftotext'),
+              [fs_text(str(a)) for a in (sys.argv[1:] if argv is None else argv)])
 
     if args.batch:
         return run_batch(args)

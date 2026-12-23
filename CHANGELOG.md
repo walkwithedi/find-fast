@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+- Security: Copy Markdown and Save Markdown… convert PDFs with `doc2kb_core.py` 2.9.1 (before 2.7.0). Files attached to a PDF are now saved one by one, by number, to a temporary path of the tool's own. Before, they were written under the names in the PDF, and a crafted name could lead outside the temporary folder and overwrite a file (CVE-2026-131842 and the earlier flaw fixed in poppler 24.03). 0.9.0 is affected; earlier versions do not convert files.
+
 ## 0.9.0
 
 - Window: several rows can be selected. Ctrl+click adds or removes a row and Shift+click selects from the row clicked last; Shift with the arrow, page, Home and End keys extends the selection (Shift+↑ ↓ also in the search box), Ctrl+Space adds or removes the current row and Ctrl with the arrows moves the focus only. In the list Ctrl+A selects every result under the current filters, rows not shown yet included (stored as ranges, so a million rows cost nothing); in the search box it still selects the text. The context menu has Select all and Select none. The status bar adds N selected, and the details panel turns into a batch view with the count, files and folders, the files' total size and the batch actions.
